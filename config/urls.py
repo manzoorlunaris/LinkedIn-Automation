@@ -29,3 +29,5 @@ urlpatterns += [
     re_path(r'^api/linkedin/organizations/?$',oauth.organizations),
     re_path(r'^api/linkedin/manual/?$',oauth.manual),
 ]
+from leads.urls import urlpatterns as lead_urls
+urlpatterns += lead_urls

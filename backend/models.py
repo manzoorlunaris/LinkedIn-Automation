@@ -27,7 +27,9 @@ class PageConnection(models.Model):
 
     Tokens are Fernet-encrypted (poster.services.encryption) and never returned by the API.
     """
-    project = models.OneToOneField(Project, on_delete=models.CASCADE)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE)
+    # Who connected it. On a shared project (no owner) every user has their own connection; nobody sees another user's.
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='page_connections')
     name = models.CharField(max_length=150)
     organization_id = models.CharField(max_length=20, blank=True)
     url = models.CharField(max_length=500, blank=True)

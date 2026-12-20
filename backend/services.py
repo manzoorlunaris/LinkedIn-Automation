@@ -33,6 +33,11 @@ def draft_for(user,id):
     try: d=Draft.objects.select_related('project').get(pk=id)
     except (Draft.DoesNotExist, ValidationError, ValueError): raise HTTPException(404,'Not found')
     project_for(user,d.project_id); return d
+def conn_for(project,user=None):
+    """The LinkedIn connection to use. Own project: its single connection. Shared project: only the one this user connected."""
+    pid=getattr(project,'pk',project); qs=PageConnection.objects.filter(project_id=pid)
+    if user is not None and Project.objects.filter(pk=pid,owner__isnull=True).exists(): qs=qs.filter(Q(user=user)|Q(user__isnull=True))
+    return qs.order_by('connected_at','pk').first()
 def can_manage_connection(user,project):
     """Only the owner may connect/disconnect a project's LinkedIn account (any user for shared projects)."""
     return project.owner_id is None or project.owner_id==user.id
@@ -290,7 +295,7 @@ def edit(id:str,e):
     d=get('drafts',id)
     if d['status'] in ('Published','Publishing'): raise HTTPException(409,'Published records are locked')
     d.update(vars(e),status='Draft',scheduled_at=None,updated=now()); d.pop('publish_error',None); return save('drafts',d)
-def transition(id:str,t):
+def transition(id:str,t,user=None):
     d=get('drafts',id); allowed={'Draft':['Review'],'Review':['Draft','Approved'],'Approved':['Review','Scheduled','Published'],'Scheduled':['Review','Published'],'Published':[]}
     if t.status not in allowed.get(d['status'],[]): raise HTTPException(409,'Invalid workflow transition')
     if t.status=='Scheduled':
@@ -299,7 +304,7 @@ def transition(id:str,t):
             if date.tzinfo is None or date<=datetime.now(timezone.utc): raise ValueError()
         except ValueError: raise HTTPException(400,'Choose a future date with timezone')
     if t.status=='Approved':
-        c=PageConnection.objects.filter(project_id=d['project_id']).first()
+        c=conn_for(d['project_id'],user)
         d['page_revision']=c.revision if c else None
     if t.status!='Published': d.pop('publish_error',None)
     d.update(status=t.status,scheduled_at=t.scheduled_at if t.status=='Scheduled' else None,updated=now()); return save('drafts',d)

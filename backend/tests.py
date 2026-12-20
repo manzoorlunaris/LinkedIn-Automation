@@ -1393,3 +1393,27 @@ class SessionRoleTests(Base):
         s = self.as_user(self.alice).get('/api/session').json()
         self.assertEqual((s['username'], s['staff']), ('alice', False))
         self.assertEqual(APIClient().get('/api/session').json()['staff'], False)
+
+
+class SharedProjectConnectionTests(Base):
+    """On a shared project each user has their own LinkedIn connection. Nobody sees or publishes with another user's."""
+
+    def test_other_users_do_not_see_my_connection(self):
+        c = self.company_connection(); c.user = self.manager; c.save()
+        url = f'/api/projects/{self.project.pk}/page'
+        mine, theirs = self.client.get(url).json(), self.as_user(self.alice).get(url).json()
+        self.assertEqual(mine['name'], 'FahrQube')
+        self.assertNotIn('name', theirs)
+        self.assertEqual(theirs['status'], 'not_connected')
+        self.assertFalse(theirs['can_publish'])
+
+    def test_second_user_connecting_does_not_replace_mine(self):
+        c = self.company_connection(); c.user = self.manager; c.save()
+        PageConnection.objects.create(project=self.project, user=self.alice, account_type='company', auth_method='oauth', name='Alice Page', organization_id='777', token=encrypt_value('ALICE'), verified=True, revision='rev-a')
+        self.assertEqual(PageConnection.objects.filter(project=self.project).count(), 2)
+        from backend.services import conn_for
+        self.assertEqual(conn_for(self.project, self.manager).organization_id, '555')
+        self.assertEqual(conn_for(self.project, self.alice).organization_id, '777')
+        self.assertIsNone(conn_for(self.project, self.bob))
+        self.as_user(self.alice).delete(f'/api/projects/{self.project.pk}/page')       # alice disconnecting leaves mine alone
+        self.assertEqual(conn_for(self.project, self.manager).organization_id, '555')

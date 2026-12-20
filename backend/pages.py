@@ -9,7 +9,7 @@ from poster.services.encryption import encrypt_value, decrypt_value
 from poster.services import linkedin_client as lc
 from .models import Project, Draft, PageConnection
 from . import connections as conn
-from .services import HTTPException, project_for, draft_for, can_manage_connection
+from .services import HTTPException, project_for, draft_for, can_manage_connection, conn_for
 
 class PageError(Exception):
     def __init__(self, message, definitive=False):
@@ -31,7 +31,7 @@ def public(c, project=None):
 def connection(request,id):
     try: p=project_for(request.user,id)
     except HTTPException: return Response({'detail':'Project not found'},status=404)
-    c=PageConnection.objects.filter(project=p).first()
+    c=conn_for(p,request.user)
     if request.method=='GET': return Response(public(c,p))
     if not can_manage_connection(request.user,p): return Response({'detail':'Only the project owner can change its LinkedIn connection.'},status=403)
     if request.method=='DELETE':
@@ -49,7 +49,7 @@ def connection(request,id):
         except Exception: return Response({'detail':'Configure valid FERNET_KEY first.'},status=400)
         manual=dict(auth_method='manual',account_type='company',member_id='',picture_url='',scopes='',token_expires_at=None,last_verified_at=None,connected_at=timezone.now())
         if token or not c or c.auth_method!='manual': manual['refresh_token']=''
-        c,_=PageConnection.objects.update_or_create(project=p,defaults={'name':name,'organization_id':org,'url':str(request.data.get('url',''))[:500],'token':encrypted,'verified':False,'revision':str(uuid.uuid4()),**manual})
+        c,_=PageConnection.objects.update_or_create(project=p,user=request.user,defaults={'name':name,'organization_id':org,'url':str(request.data.get('url',''))[:500],'token':encrypted,'verified':False,'revision':str(uuid.uuid4()),**manual})
         return Response(public(c,p))
     if not c or not c.token: return Response({'detail':'Connect a LinkedIn account first.'},status=400)
     if c.account_type!=p.account_type: return Response({'detail':'Connection type does not match this project.'},status=400)
@@ -70,9 +70,9 @@ def connection(request,id):
 def _record(c, message):
     c.last_publish_status=message[:300]; c.last_publish_at=timezone.now(); c.save(update_fields=['last_publish_status','last_publish_at'])
 
-def destination(d):
+def destination(d,user=None):
     """Return (connection, token) for the draft's own project, or raise PageError. Never crosses projects or types."""
-    project=d.project; c=PageConnection.objects.filter(project_id=d.project_id).first()
+    project=d.project; c=conn_for(d.project_id,user)
     label='LinkedIn profile' if project.account_type=='personal' else 'LinkedIn company page'
     if not c or c.account_type!=project.account_type: raise PageError(f'Connect this project\'s {label} first.')
     st=conn.status(c,project.account_type)
@@ -83,11 +83,11 @@ def destination(d):
     except conn.ConnectionError_ as e: raise PageError(str(e))
     return c, token
 
-def publish_draft(id):
+def publish_draft(id,user=None):
     try: d0=Draft.objects.select_related('project').get(pk=id)
     except (Draft.DoesNotExist, ValueError): raise PageError('Draft not found.')
     if d0.payload.get('status') not in ('Approved','Scheduled'): raise PageError('Only approved drafts may publish.')
-    c,token=destination(d0)
+    c,token=destination(d0,user)
     with transaction.atomic():
         d=Draft.objects.select_for_update().get(pk=id); old=d.payload; data=old.copy()
         if old.get('status') not in ('Approved','Scheduled'): raise PageError('Only approved drafts may publish.')
@@ -149,5 +149,5 @@ def _uncertain(id,data,c):
 def publish(request,id):
     try: draft_for(request.user,id)
     except HTTPException as e: return Response({'detail':e.detail},status=e.status)
-    try: return Response(publish_draft(id))
+    try: return Response(publish_draft(id,request.user))
     except (PageError,Draft.DoesNotExist) as e: return Response({'detail':str(e)},status=409)

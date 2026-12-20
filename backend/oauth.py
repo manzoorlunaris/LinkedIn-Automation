@@ -16,6 +16,7 @@ from rest_framework.response import Response
 from poster.services import linkedin_client as lc
 from poster.services.encryption import encrypt_value, decrypt_value
 from .models import Project, PageConnection
+from .services import conn_for
 from .serializers import ProjectSerializer
 from .services import visible_projects, can_manage_connection, now
 from . import connections as conn
@@ -53,11 +54,11 @@ def requested_scopes(kind, data):
     return ' '.join(raw)
 
 
-def resolve_app(project, creds):
+def resolve_app(project, creds, user=None):
     """Credentials to use: typed ones, else the project's stored ones, else the optional server default."""
     if creds:
         return creds
-    existing = PageConnection.objects.filter(project=project).first() if project else None
+    existing = conn_for(project, user) if project else None
     return conn.app_credentials(existing) if existing else conn.app_credentials()
 DEFAULT_PROMPT = {
     'personal': 'Write useful, evidence-based LinkedIn content in my own first-person professional voice. Avoid invented claims.',
@@ -122,13 +123,13 @@ def start(request):
         scopes = requested_scopes(account_type, request.data)
     except BadInput as e:
         return Response({'detail': str(e)}, status=400)
-    cid, secret = resolve_app(project, creds)
+    cid, secret = resolve_app(project, creds, request.user)
     if not cid:
         return Response({'detail': 'Enter your LinkedIn app Client ID and Client Secret.'}, status=400)
-    existing = PageConnection.objects.filter(project=project).first() if project else None
+    existing = conn_for(project, request.user) if project else None
     if creds and project and (not existing or not existing.token):
         # Remember the app for retries (e.g. while Community Management approval is pending). No token yet.
-        PageConnection.objects.update_or_create(project=project, defaults=dict(
+        PageConnection.objects.update_or_create(project=project, user=request.user, defaults=dict(
             account_type=project.account_type, client_id=cid, client_secret=encrypt_value(secret),
             name=existing.name if existing else project.payload.get('name', '')[:150], token='',
             revision=existing.revision if existing else str(uuid.uuid4())))
@@ -172,8 +173,8 @@ def callback(request):
     return company_authorized(request, project, access, grant)
 
 
-def save_connection(project, grant, auth_method='oauth', verified=True, **fields):
-    old = PageConnection.objects.filter(project=project).first()
+def save_connection(project, grant, auth_method='oauth', verified=True, user=None, **fields):
+    old = conn_for(project, user)
     same = old and old.token and old.account_type == fields['account_type'] and old.member_id == fields.get('member_id', '') and old.organization_id == fields.get('organization_id', '')
     app = {'client_id': grant['client_id'], 'client_secret': grant['client_secret']} if grant.get('client_id') else {}
     defaults = dict(fields, **app, token=grant['token'], refresh_token=grant['refresh'], scopes=grant['scopes'], auth_method=auth_method, verified=verified,
@@ -182,7 +183,7 @@ def save_connection(project, grant, auth_method='oauth', verified=True, **fields
                     # Same destination keeps approvals valid; a new destination requires reapproval.
                     revision=old.revision if same else str(uuid.uuid4()))
     defaults.setdefault('organization_id', ''); defaults.setdefault('member_id', ''); defaults.setdefault('picture_url', '')
-    c, _ = PageConnection.objects.update_or_create(project=project, defaults=defaults)
+    c, _ = PageConnection.objects.update_or_create(project=project, user=user, defaults=defaults)
     return c
 
 
@@ -201,7 +202,7 @@ def save_personal(user, project, grant, info, method):
         project = Project.objects.filter(owner=user, account_type='personal', pageconnection__member_id=member).first()
     if project is None:
         project = new_project(user, 'personal', name, f'Personal LinkedIn profile of {name}.')
-    save_connection(project, grant, auth_method=method, account_type='personal', member_id=member, name=name,
+    save_connection(project, grant, auth_method=method, user=user, account_type='personal', member_id=member, name=name,
                     picture_url=picture if picture.startswith('https://') and len(picture) <= 1000 else '', url='')
     return project
 
@@ -275,7 +276,7 @@ def organizations(request):
         return Response({'detail': 'You cannot connect a company page to that project.'}, status=403)
     if project is None:
         project = new_project(request.user, 'company', org['name'], f"LinkedIn company page {org['name']}.")
-    save_connection(project, p, account_type='company', organization_id=org['id'], name=org['name'], url=org['url'])
+    save_connection(project, p, user=request.user, account_type='company', organization_id=org['id'], name=org['name'], url=org['url'])
     request.session.pop('linkedin_org_selection', None)
     return Response({'project_id': str(project.pk)})
 
@@ -306,7 +307,7 @@ def manual(request):
     org = str(d.get('organization_id', '')).strip().removeprefix('urn:li:organization:')
     if kind == 'company' and not re.fullmatch(r'[1-9][0-9]{0,19}', org):
         return Response({'detail': 'Enter the numeric organization ID (or urn:li:organization:ID) of the company page.'}, status=400)
-    cid, secret = resolve_app(project, creds)
+    cid, secret = resolve_app(project, creds, request.user)
     grant = {'token': encrypt_value(token), 'refresh': '', 'expires_in': 0, 'scopes': '',
              'client_id': cid or '', 'client_secret': encrypt_value(secret) if cid else ''}
     if cid:
@@ -340,6 +341,6 @@ def manual(request):
         name = name or f'Organization {org}'
         if project is None:
             project = new_project(request.user, 'company', name, f'LinkedIn company page {name}.')
-        save_connection(project, grant, auth_method='manual', verified=verified, account_type='company', organization_id=org, name=name, url=url)
-    c = PageConnection.objects.get(project=project)
+        save_connection(project, grant, auth_method='manual', verified=verified, user=request.user, account_type='company', organization_id=org, name=name, url=url)
+    c = conn_for(project, request.user)
     return Response({'project_id': str(project.pk), 'connection': conn.public(c, project)})

@@ -75,7 +75,7 @@ def transition(request,id):
     s.draft_for(request.user, id)
     data=validated(TransitionSerializer, request)
     if data['status']=='Approved' and not request.user.is_staff: return Response({'detail':'Manager approval required'},status=403)
-    return Response(s.transition(id, SimpleNamespace(**data)))
+    return Response(s.transition(id, SimpleNamespace(**data), request.user))
 
 
 @endpoint(['GET'])
