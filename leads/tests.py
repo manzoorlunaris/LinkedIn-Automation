@@ -1,15 +1,16 @@
 import json
 import os
 import socket
-from datetime import datetime, timezone as tz
+from datetime import datetime, timedelta, timezone as tz
 from unittest import mock
 
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from . import emailgen, llm, mailbox, matching, netutil, pipeline, research, sources
-from .models import Company, Contact, FocusArea, JobPosting, LeadSettings, OutreachEmail
+from .models import Company, Contact, FocusArea, JobPosting, LeadSettings, OutreachEmail, SearchRun
 
 BA_LIST = {'stellenangebote': [
     {'refnr': '10001-ABC-S', 'titel': 'Full Stack Entwickler (m/w/d)', 'arbeitgeber': 'Muster Software GmbH',
@@ -379,8 +380,13 @@ class ApiTests(Base):
             pipeline.auto_tick()
             rs.assert_not_called()
 
-    def test_auto_search_on_by_default(self):
-        self.assertTrue(LeadSettings.get().auto_search)
+    def test_auto_search_is_off_until_start_is_pressed(self):
+        self.assertFalse(LeadSettings.get().auto_search)
+        with mock.patch('leads.pipeline.run_search') as rs:
+            pipeline.auto_tick()
+            rs.assert_not_called()
+        self.assertTrue(self.client.put('/api/leads/settings', {'auto_search': True}, format='json').json()['auto_search'])     # Start
+        self.assertFalse(self.client.put('/api/leads/settings', {'auto_search': False}, format='json').json()['auto_search'])   # Stop
 
     def test_auto_tick_off_when_disabled(self):
         LeadSettings.objects.update(auto_search=False)
@@ -860,3 +866,212 @@ class MovedMigrationTests(Base):
         mod.move(dj_apps, None)
         old.refresh_from_db(); fresh.refresh_from_db()
         self.assertEqual((old.status, fresh.status), ('Approved', 'Draft'))
+
+
+class SchedulerTests(Base):
+    """The automation: run_scheduler -> automatic search (all APIs plus the AI web search) -> waiting list -> drafts."""
+
+    def web_rows(self):
+        return PlaceSearchTests.web_rows(self, 'Webfirma GmbH')
+
+    def set_auto(self, **kw):
+        s = LeadSettings.get()
+        for k, v in dict(auto_search=True, use_web_search=True, auto_process=True, search_interval_hours=24, search_days=14, last_auto_run=None, max_open_drafts=15).items():
+            setattr(s, k, kw.get(k, v))
+        s.save()
+
+    def env(self, web=True):
+        return [mock.patch('leads.sources.http_json', side_effect=fake_http), mock.patch('leads.netutil.safe_get', side_effect=fake_page),
+                mock.patch('leads.llm.complete_json', side_effect=fake_ai), mock.patch('leads.llm.ready', return_value=True),
+                mock.patch('leads.sources.search_web', return_value=self.web_rows())]
+
+    def run_with(self, fn):
+        ps = self.env()
+        for p in ps:
+            p.start(); self.addCleanup(p.stop)
+        return fn()
+
+    def test_auto_search_uses_every_source_and_writes_drafts(self):
+        self.set_auto()
+        self.run_with(lambda: pipeline.auto_tick())
+        run = SearchRun.objects.get()
+        self.assertEqual((run.trigger, run.status), ('auto', 'done'))
+        self.assertEqual(set(run.stats), {'bundesagentur', 'arbeitnow', 'eures', 'websearch'})
+        for k in ('bundesagentur', 'arbeitnow', 'eures', 'websearch'):
+            self.assertGreater(run.stats[k]['new'], 0, k)
+        self.assertTrue(JobPosting.objects.filter(source='websearch').exists())
+        self.assertGreater(OutreachEmail.objects.count(), 0)                       # the waiting list wrote drafts after the search
+        self.assertIsNotNone(LeadSettings.get().last_auto_run)
+
+    def test_second_tick_inside_the_interval_does_nothing(self):
+        self.set_auto()
+        self.run_with(lambda: (pipeline.auto_tick(), pipeline.auto_tick(), pipeline.auto_tick()))
+        self.assertEqual(SearchRun.objects.count(), 1)
+
+    def test_interval_in_days(self):
+        s = LeadSettings.get()
+        s.auto_search, s.search_interval_hours = True, 48
+        for hours_ago, due in ((47, False), (49, True)):
+            s.last_auto_run = timezone.now() - timedelta(hours=hours_ago)
+            self.assertEqual(pipeline.search_due(s), due, hours_ago)
+        s.last_auto_run, s.auto_search = None, False
+        self.assertFalse(pipeline.search_due(s))
+        s.auto_search = True
+        self.assertTrue(pipeline.search_due(s))                                     # never ran: runs at once
+
+    def test_next_run_is_shown_and_follows_the_interval(self):
+        self.set_auto(search_interval_hours=72, last_auto_run=timezone.now())
+        d = self.client.get('/api/leads/settings').json()
+        gap = datetime.fromisoformat(d['next_auto_run'].replace('Z', '+00:00')) - datetime.fromisoformat(d['last_auto_run'].replace('Z', '+00:00'))
+        self.assertEqual(gap, timedelta(hours=72))
+        r = self.client.put('/api/leads/settings', {'search_interval_hours': 168, 'search_days': 30}, format='json')
+        self.assertEqual((r.json()['search_interval_hours'], r.json()['search_days']), (168, 30))
+
+    def test_web_search_off_skips_only_the_ai_search(self):
+        self.set_auto(use_web_search=False)
+        self.run_with(lambda: pipeline.auto_tick())
+        run = SearchRun.objects.get()
+        self.assertEqual(run.stats['websearch']['found'], 0)
+        self.assertGreater(run.stats['arbeitnow']['new'], 0)
+        self.assertFalse(JobPosting.objects.filter(source='websearch').exists())
+
+    def test_look_back_days_reach_the_sources(self):
+        self.set_auto(search_days=5)
+        with mock.patch('leads.pipeline.run_search', return_value=mock.Mock(new_job_ids=[])) as rs, mock.patch('leads.pipeline.kick', return_value=0):
+            pipeline.auto_tick()
+        self.assertEqual(rs.call_args[1], {'days': 5})
+        self.assertEqual(rs.call_args[0], ('auto',))
+
+    def test_one_failing_source_does_not_stop_the_others(self):
+        self.set_auto()
+        ps = self.env()
+        ps.append(mock.patch('leads.sources.search_bundesagentur', side_effect=sources.SourceError('HTTP 403', status=403)))
+        for p in ps:
+            p.start(); self.addCleanup(p.stop)
+        pipeline.auto_tick()
+        run = SearchRun.objects.get()
+        self.assertEqual(run.status, 'done')
+        self.assertIn('403', run.stats['bundesagentur']['error'])
+        self.assertGreater(run.stats['arbeitnow']['new'], 0)
+        self.assertGreater(run.stats['websearch']['new'], 0)
+
+    def test_search_runs_in_its_own_thread_and_never_twice(self):
+        import threading
+        self.set_auto()
+        started, release, calls = threading.Event(), threading.Event(), []
+
+        def slow(*a, **kw):
+            calls.append(1); started.set(); release.wait(5)
+            return mock.Mock(new_job_ids=[])
+        with mock.patch('leads.pipeline.run_search', side_effect=slow), mock.patch('leads.pipeline.kick', return_value=0):
+            self.assertEqual(pipeline.auto_tick(background=True), 0)               # returns at once: LinkedIn publishing is not blocked
+            self.assertTrue(started.wait(5))
+            LeadSettings.objects.update(last_auto_run=None)                        # even if it looked due again, no second search starts
+            pipeline.auto_tick(background=True)
+            self.assertEqual(len(calls), 1)
+            release.set()
+            for _ in range(50):
+                if pipeline.SEARCH_LOCK.acquire(blocking=False):
+                    pipeline.SEARCH_LOCK.release(); break
+                threading.Event().wait(.05)
+            else:
+                self.fail('search thread did not finish')
+
+    def test_recover_stuck_jobs_and_runs(self):
+        old = timezone.now() - timedelta(hours=1)
+        mk = lambda n, **kw: JobPosting.objects.create(source='arbeitnow', source_id=n, dedupe_key=n, company_name=n, title='Dev', **kw)
+        a, b, c = mk('a', pipeline='running', pipeline_updated=old), mk('b', pipeline='queued', pipeline_updated=timezone.now()), mk('c', pipeline='queued')
+        r_old = SearchRun.objects.create(); SearchRun.objects.filter(pk=r_old.pk).update(started=old)
+        r_new = SearchRun.objects.create()
+        self.assertEqual(pipeline.recover_stuck(20), 2)                             # old running job and the queued one without a time
+        for j in (a, b, c):
+            j.refresh_from_db()
+        self.assertEqual((a.pipeline, b.pipeline, c.pipeline), ('idle', 'queued', 'idle'))
+        r_old.refresh_from_db(); r_new.refresh_from_db()
+        self.assertEqual((r_old.status, r_new.status), ('failed', 'running'))
+        self.assertEqual(pipeline.recover_stuck(0), 1)                              # fresh scheduler process: nothing can still be running
+        b.refresh_from_db(); self.assertEqual(b.pipeline, 'idle')
+
+    def test_run_scheduler_command_once(self):
+        from django.core.management import call_command
+        self.set_auto()
+        ps = self.env()
+        for p in ps:
+            p.start(); self.addCleanup(p.stop)
+        with mock.patch('backend.management.commands.run_scheduler.tick') as tick:
+            call_command('run_scheduler', '--once')
+        tick.assert_called_once()
+        self.assertEqual(SearchRun.objects.get().trigger, 'auto')
+        self.assertGreater(OutreachEmail.objects.count(), 0)
+
+    def test_a_failing_linkedin_tick_does_not_stop_lead_automation(self):
+        from django.core.management import call_command
+        self.set_auto()
+        ps = self.env()
+        for p in ps:
+            p.start(); self.addCleanup(p.stop)
+        with mock.patch('backend.management.commands.run_scheduler.tick', side_effect=RuntimeError('boom')):
+            call_command('run_scheduler', '--once')
+        self.assertEqual(SearchRun.objects.count(), 1)
+
+    def test_a_crashing_lead_tick_does_not_stop_the_scheduler(self):
+        from django.core.management import call_command
+        with mock.patch('backend.management.commands.run_scheduler.tick') as tick, mock.patch('leads.pipeline.auto_tick', side_effect=RuntimeError('boom')):
+            call_command('run_scheduler', '--once')
+        tick.assert_called_once()
+
+    def test_auto_process_off_still_saves_jobs_but_writes_no_drafts(self):
+        self.set_auto(auto_process=False)
+        self.run_with(lambda: pipeline.auto_tick())
+        self.assertGreater(JobPosting.objects.count(), 0)
+        self.assertEqual(OutreachEmail.objects.count(), 0)
+
+    def test_draft_limit_holds_in_automation(self):
+        self.set_auto(max_open_drafts=1)
+        self.run_with(lambda: pipeline.auto_tick())
+        self.assertEqual(OutreachEmail.objects.filter(status='Draft').count(), 1)
+        self.assertGreater(JobPosting.objects.filter(status='New').count(), 0)     # the rest wait
+
+    def test_scheduler_tick_recovers_stuck_jobs_by_itself(self):
+        j = JobPosting.objects.create(source='arbeitnow', source_id='s1', dedupe_key='s1', company_name='Stuck GmbH', title='Dev', pipeline='running',
+                                      pipeline_updated=timezone.now() - timedelta(hours=2))
+        LeadSettings.objects.update(auto_search=False, auto_process=False)
+        pipeline.auto_tick()
+        j.refresh_from_db()
+        self.assertEqual(j.pipeline, 'idle')
+
+    def test_scheduler_heartbeat_shows_running_or_not(self):
+        self.assertEqual(self.client.get('/api/leads/scheduler').json(), {'running': False, 'seen': ''})
+        from django.core.management import call_command
+        with mock.patch('backend.management.commands.run_scheduler.tick'):
+            call_command('run_scheduler', '--once')
+        d = self.client.get('/api/leads/scheduler').json()
+        self.assertTrue(d['running'])
+        self.assertTrue(self.client.get('/api/leads/settings').json()['scheduler']['running'])
+        LeadSettings.objects.update(scheduler_seen=timezone.now() - timedelta(minutes=4))
+        self.assertFalse(self.client.get('/api/leads/scheduler').json()['running'])            # scheduler was closed
+
+    def test_stopped_automation_is_skipped_while_the_other_one_runs(self):
+        """LinkedIn tick always runs; the lead search only when Start was pressed."""
+        from django.core.management import call_command
+        self.set_auto(auto_search=False)
+        ps = self.env()
+        for p in ps:
+            p.start(); self.addCleanup(p.stop)
+        with mock.patch('backend.management.commands.run_scheduler.tick') as tick:
+            call_command('run_scheduler', '--once')
+        tick.assert_called_once()
+        self.assertEqual(SearchRun.objects.count(), 0)
+        self.set_auto(auto_search=True)
+        with mock.patch('backend.management.commands.run_scheduler.tick') as tick:
+            call_command('run_scheduler', '--once')
+        tick.assert_called_once()
+        self.assertEqual(SearchRun.objects.count(), 1)
+
+    def test_migration_stops_existing_automatic_search(self):
+        import importlib
+        mod = importlib.import_module('leads.migrations.0012_start_stop_heartbeat')
+        LeadSettings.objects.update(auto_search=True)
+        from django.apps import apps as dj_apps
+        mod.stop_auto(dj_apps, None)
+        self.assertFalse(LeadSettings.get().auto_search)

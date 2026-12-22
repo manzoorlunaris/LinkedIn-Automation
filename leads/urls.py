@@ -8,6 +8,7 @@ urlpatterns = [
     re_path(r'^api/leads/focus-areas/(?P<id>\d+)/?$', v.focus_area),
     re_path(r'^api/leads/jobs/?$', v.jobs),
     re_path(r'^api/leads/jobs/bulk/?$', v.jobs_bulk),
+    re_path(r'^api/leads/scheduler/?$', v.scheduler_state),
     re_path(r'^api/leads/mailbox/check/?$', v.mailbox_check),
     re_path(r'^api/leads/mailbox/connect/?$', v.mailbox_connect),
     re_path(r'^api/leads/mailbox/disconnect/?$', v.mailbox_disconnect),

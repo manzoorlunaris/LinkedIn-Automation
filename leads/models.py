@@ -32,7 +32,8 @@ class LeadSettings(models.Model):
         'extension of the client\'s team. Instead of a long and expensive search for a full-time employee, the client '
         'gets a skilled developer who can start within days, with flexible monthly terms and no recruiting effort.'))
     proof_points = models.TextField(blank=True, help_text='Optional real facts about us. Only these may be used as references in emails.')
-    auto_search = models.BooleanField(default=True)
+    auto_search = models.BooleanField(default=False)   # the Start / Stop button of the automatic search
+    scheduler_seen = models.DateTimeField(null=True, blank=True)   # heartbeat of run_scheduler
     search_interval_hours = models.PositiveIntegerField(default=24)
     search_days = models.PositiveIntegerField(default=14)
     use_web_search = models.BooleanField(default=True)

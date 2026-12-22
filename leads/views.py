@@ -104,7 +104,7 @@ SETTING_FIELDS = {'sender_name': 120, 'sender_role': 120, 'company_name': 150, '
 def settings_d(s):
     d = {k: getattr(s, k) for k in SETTING_FIELDS}
     d.update(auto_search=s.auto_search, search_interval_hours=s.search_interval_hours, search_days=s.search_days, auto_process=s.auto_process, use_web_search=s.use_web_search,
-             max_open_drafts=s.max_open_drafts, last_auto_run=iso(s.last_auto_run), next_auto_run=iso((s.last_auto_run + timedelta(hours=max(1, s.search_interval_hours))) if s.last_auto_run else None), ready_for_email=s.ready_for_email, ai_ready=llm.ready(),
+             scheduler=pipeline.scheduler_status(), max_open_drafts=s.max_open_drafts, last_auto_run=iso(s.last_auto_run), next_auto_run=iso((s.last_auto_run + timedelta(hours=max(1, s.search_interval_hours))) if s.last_auto_run else None), ready_for_email=s.ready_for_email, ai_ready=llm.ready(),
              ai=llm.model_info())
     return d
 
@@ -380,6 +380,11 @@ def email_to_mailbox(request, id):
         e.save(update_fields=['mailbox_saved_at', 'mailbox_address', 'status'])
         pipeline.kick_safe()
     return Response(email_d(e))
+
+
+@endpoint(['GET'])
+def scheduler_state(request):
+    return Response(pipeline.scheduler_status())
 
 
 @endpoint(['GET'])

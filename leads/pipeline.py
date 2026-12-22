@@ -3,7 +3,7 @@ import threading
 import time
 from datetime import timedelta
 
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, models, transaction
 from django.utils import timezone
 
 from . import emailgen, images, llm, research, sources
@@ -391,11 +391,61 @@ def queue_new_jobs(run=None, background=None):
     return kick(background)
 
 
-def auto_tick():
-    """Called by the scheduler loop. Runs the search at the configured interval, and keeps the waiting list moving."""
+def heartbeat():
+    """run_scheduler calls this in every loop so the app can show whether the scheduler is running."""
+    LeadSettings.objects.filter(pk=LeadSettings.get().pk).update(scheduler_seen=timezone.now())
+
+
+def scheduler_status():
+    seen = LeadSettings.get().scheduler_seen
+    return {'running': bool(seen and timezone.now() - seen < timedelta(minutes=3)), 'seen': seen.isoformat() if seen else ''}
+
+
+SEARCH_LOCK = threading.Lock()   # one automatic search at a time in this process
+
+
+def recover_stuck(minutes=20):
+    """After a crash or a restart, jobs left as queued/running and searches left as running would wait forever. Put them back."""
+    cut = timezone.now() - timedelta(minutes=minutes)
+    with RUN_LOCK:
+        busy = set(RUNNING)
+    stale = JobPosting.objects.filter(pipeline__in=['queued', 'running']).exclude(pk__in=busy)
+    stale = stale.filter(models.Q(pipeline_updated__lt=cut) | models.Q(pipeline_updated__isnull=True)) if minutes else stale
+    n = stale.update(pipeline='idle')
+    SearchRun.objects.filter(status='running', started__lt=cut).update(status='failed', error='Interrupted (the server was restarted)', finished=timezone.now())
+    return n
+
+
+def search_due(s):
+    return bool(s.auto_search and not (s.last_auto_run and timezone.now() - s.last_auto_run < timedelta(hours=max(1, s.search_interval_hours))))
+
+
+def auto_tick(background=False):
+    """Called by the scheduler loop. Runs the full search (all sources plus the AI web search when enabled) at the configured
+    interval, then keeps the waiting list moving. background=True runs the search in its own thread so that LinkedIn
+    publishing in the same loop is never blocked by a long search."""
+    recover_stuck()
     s = LeadSettings.get()
-    if s.auto_search and not (s.last_auto_run and timezone.now() - s.last_auto_run < timedelta(hours=max(1, s.search_interval_hours))):
+    if search_due(s) and SEARCH_LOCK.acquire(blocking=False):
         s.last_auto_run = timezone.now()
         s.save(update_fields=['last_auto_run'])
-        run_search('auto', days=s.search_days)
+        days = s.search_days
+
+        def go():
+            close_old_connections()
+            try:
+                print('Lead search started (all sources + AI web search if on).', flush=True)
+                run = run_search('auto', days=days)
+                stats = run.stats if isinstance(run.stats, dict) else {}
+                print(f'Lead search {run.status}: {sum(v.get("new", 0) for v in stats.values())} new jobs.', flush=True)
+                kick(background)
+            except Exception as e:
+                print('leads auto search failed:', type(e).__name__, str(e)[:200], flush=True)
+            finally:
+                SEARCH_LOCK.release()
+                close_old_connections()
+        if background:
+            threading.Thread(target=go, daemon=True).start()
+            return 0
+        go()
     return kick(True)

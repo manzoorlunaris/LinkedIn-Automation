@@ -209,3 +209,5 @@ dialog[open]{animation:pop .22s cubic-bezier(.2,.8,.2,1)}dialog::backdrop{backdr
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}}
 ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:#c9d3e6;border-radius:8px;border:2px solid transparent;background-clip:padding-box}::-webkit-scrollbar-thumb:hover{background:#aebbd6;background-clip:padding-box;border:2px solid transparent}
 @media (prefers-reduced-motion:reduce){*,*::after{animation:none!important;transition:none!important}.bg{display:none}}
+.auto-state{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:12px 14px;margin:2px 0 14px;border:1px solid #e4e9f1;border-radius:12px;background:#f8faff}.auto-state>div{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.auto-state .mb-chip{padding:4px 10px;font-size:12px}.auto-state+small{display:block;margin:-6px 0 12px}
+.auto-state .mb-chip{border:1px solid #b9e3c8;background:#eefaf2;color:#16733a;border-radius:20px;font-weight:600}.auto-state .mb-chip.moved{border-color:#f0d9a8;background:#fff8e8;color:#8a5a00}
