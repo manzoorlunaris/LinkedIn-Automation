@@ -4,7 +4,7 @@ import re
 import unicodedata
 
 ROLE_WORDS = ('entwickl', 'develop', 'engineer', 'programmier', 'ingenieur', 'architekt', 'architect', 'devops', 'sre', 'softwaretechnik',
-              'informatiker', 'coder', 'swe')
+              'informatiker', 'coder', 'swe', 'design', 'tester', 'consultant', 'berater', 'scientist')
 LEGAL_SUFFIX = re.compile(r'\b(gmbh\s*&\s*co\.?\s*kg|gmbh|mbh|ag|se|kg|ug(?:\s*\(haftungsbeschränkt\))?|e\.?\s?k\.?|e\.?\s?v\.?|ohg|gbr|inc\.?|ltd\.?|llc|sarl|sàrl|s\.a\.|b\.v\.|bv|co\.?|kgaa|partg)\b', re.I)
 AGENCY_WORDS = ('personaldienst', 'zeitarbeit', 'personalvermittlung', 'personalberatung', 'personalleasing', 'arbeitnehmerüberlassung', 'recruit',
                 'staffing', 'headhunt', 'talent', 'randstad', 'adecco', 'manpower', 'hays', 'gulp', 'amadeus fire', 'akkodis', 'brunel',

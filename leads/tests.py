@@ -746,6 +746,49 @@ class PlaceSearchTests(Base):
         self.assertEqual(sj.call_args[0][1]['city'], 'Zürich')
 
 
+class CountryCityFlowTests(Base):
+    def rows(self):
+        mk = lambda t, c, loc, cc: dict(source='websearch', source_id='https://x.example/' + t, title='Backend Entwickler', company=c, description='Django', location=loc, country=cc,
+                                       url='https://x.example/' + t, posted_at=None, company_website='', contact_email='', contact_name='', external_url='', note='')
+        return [mk('a', 'Berlin Firma GmbH', 'Berlin', 'DE'), mk('b', 'Wien Firma GmbH', 'Wien', 'AT'), mk('c', 'Zug Firma AG', 'Zug', 'CH')]
+
+    def place(self, **body):
+        calls = []
+        def sw(name, kws, countries, days=14, city=''):
+            calls.append((name, list(countries), city)); return self.rows(), dict(returned=3, kept=3, dropped={'no_url_cited': 0, 'invalid': 0})
+        with mock.patch('leads.llm.ready', return_value=True), mock.patch('leads.sources.search_web', side_effect=sw), \
+                mock.patch('leads.pipeline.queue_new_jobs', return_value=0), mock.patch('leads.sources.search_bundesagentur') as ba, mock.patch('leads.sources.search_eures') as eu:
+            r = self.client.post('/api/leads/search', dict(web_only=True, **body), format='json')
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertFalse(ba.called or eu.called)
+        return calls
+
+    def test_place_search_country_city_and_focus(self):
+        calls = self.place(country='AT', city='Wien')
+        self.assertTrue(all(c[1] == ['AT'] and c[2] == 'Wien' for c in calls))
+        self.assertEqual(len(calls), FocusArea.objects.filter(enabled=True).count())
+        self.assertEqual(list(JobPosting.objects.values_list('country', flat=True)), ['AT'])          # rows of other countries never saved
+
+    def test_one_focus_area_only_and_all_countries(self):
+        f = FocusArea.objects.get(name='Backend')
+        calls = self.place(focus=f.id)
+        self.assertEqual([c[0] for c in calls], ['Backend'])
+        self.assertEqual(calls[0][1], ['DE', 'AT', 'CH'])
+        self.assertEqual(set(JobPosting.objects.values_list('country', flat=True)), {'DE', 'AT', 'CH'})
+
+    def test_full_search_with_one_country_skips_other_country_sources(self):
+        with mock.patch('leads.sources.search_bundesagentur', return_value=[]) as ba, mock.patch('leads.sources.search_eures', return_value=[]) as eu, \
+                mock.patch('leads.sources.fetch_arbeitnow', return_value=[]), mock.patch('leads.pipeline.time.sleep'):
+            pipeline.run_search('manual', country='AT')
+            self.assertFalse(ba.called)
+            self.assertTrue(eu.called)
+            self.assertTrue(all(c.kwargs.get('countries') == ['at'] for c in eu.call_args_list))
+            ba.reset_mock(); eu.reset_mock()
+            pipeline.run_search('manual', country='DE')
+            self.assertTrue(ba.called)
+            self.assertFalse(eu.called)
+
+
 class MailboxTests(Base):
     """Every user connects their own mailbox. Nobody sees or uses another user's mailbox or password."""
 
@@ -866,6 +909,64 @@ class MovedMigrationTests(Base):
         mod.move(dj_apps, None)
         old.refresh_from_db(); fresh.refresh_from_db()
         self.assertEqual((old.status, fresh.status), ('Approved', 'Draft'))
+
+
+class FocusAreaSeedTests(Base):
+    NEW = ['WordPress and Shopify', 'Cloud and Kubernetes', 'UI/UX Design', 'QA and Testing', 'ERP and Odoo', 'AI Solutions']
+
+    def test_migration_adds_only_missing_areas_and_keeps_edits(self):
+        import importlib
+        m = importlib.import_module('leads.migrations.0013_more_focus_areas')
+        from django.apps import apps
+        FocusArea.objects.filter(name__in=self.NEW[:2]).delete()
+        FocusArea.objects.filter(name='Backend').update(keywords='My own keyword')
+        FocusArea.objects.create(name='qa and testing', keywords='Mein Tester', enabled=False)       # same name in another case: not added twice
+        FocusArea.objects.filter(name='QA and Testing').delete()
+        m.add(apps, None)
+        m.add(apps, None)                                                                              # running twice changes nothing
+        names = list(FocusArea.objects.values_list('name', flat=True))
+        for n in self.NEW:
+            self.assertEqual(len([x for x in names if x.lower() == n.lower()]), 1, n)
+        self.assertEqual(FocusArea.objects.get(name='Backend').keywords, 'My own keyword')
+        self.assertFalse(FocusArea.objects.get(name__iexact='qa and testing').enabled)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_fresh_database_has_old_and_new_areas(self):
+        FocusArea.objects.all().delete()
+        import importlib
+        from django.apps import apps
+        importlib.import_module('leads.migrations.0002_seed_focus_areas').seed(apps, None)
+        importlib.import_module('leads.migrations.0013_more_focus_areas').add(apps, None)
+        self.assertEqual(FocusArea.objects.count(), 11)
+
+    def test_titles_of_new_areas_match(self):
+        for title, area in [('WordPress Entwickler (m/w/d)', 'WordPress and Shopify'), ('Shopify Developer', 'WordPress and Shopify'), ('Senior UX Designer', 'UI/UX Design'),
+                            ('Software Tester (m/w/d)', 'QA and Testing'), ('Test Automation Engineer', 'QA and Testing'), ('Odoo Consultant', 'ERP and Odoo'),
+                            ('Azure Cloud Engineer', 'Cloud and Kubernetes'), ('AI Engineer', 'AI Solutions')]:
+            kw = FocusArea.objects.get(name=area).keyword_list
+            self.assertTrue(matching.title_matches(title, kw), title)
+        self.assertFalse(matching.title_matches('Buchhalter', FocusArea.objects.get(name='UI/UX Design').keyword_list))
+
+    def test_eures_and_web_search_serve_every_area(self):
+        areas = list(FocusArea.objects.filter(enabled=True))
+        self.assertEqual(len(areas), 11)
+        terms = pipeline.spread_terms(areas)
+        self.assertLessEqual(len(terms), 60)
+        for a in areas:
+            self.assertGreaterEqual(len([k for k in a.keyword_list if k in terms]), 4, a.name)      # no area is starved by the cap
+        asked, web = [], []
+        def eures(kw, countries=('at', 'ch'), size=50):
+            asked.append(kw); return []
+        def search_web(name, kws, countries, days=14, city=''):
+            web.append(name); return [], dict(returned=0, kept=0, dropped={})
+        with mock.patch('leads.sources.search_eures', side_effect=eures), mock.patch('leads.sources.search_bundesagentur', return_value=[]), \
+                mock.patch('leads.sources.fetch_arbeitnow', return_value=[]), mock.patch('leads.llm.ready', return_value=True), \
+                mock.patch('leads.sources.search_web', side_effect=search_web), mock.patch('leads.pipeline.time.sleep'):
+            s = LeadSettings.get(); s.use_web_search = True; s.save()
+            pipeline.run_search('manual', days=7)
+        self.assertEqual(set(web), {a.name for a in areas})
+        for a in areas:
+            self.assertTrue(set(a.keyword_list) & set(asked), a.name)
 
 
 class SchedulerTests(Base):

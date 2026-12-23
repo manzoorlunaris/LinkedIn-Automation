@@ -28,6 +28,18 @@ def search_terms(areas):
     return list(terms.values())
 
 
+def spread_terms(areas, limit=60):
+    """Keywords taken in turns from every focus area (1st of each, then 2nd of each ...), so a capped source still serves all areas."""
+    lists = [[kw for kw in a.keyword_list] for a in areas]
+    seen, out = set(), []
+    for i in range(max((len(x) for x in lists), default=0)):
+        for kws in lists:
+            if i < len(kws) and kws[i].lower() not in seen:
+                seen.add(kws[i].lower())
+                out.append(kws[i])
+    return out[:limit]
+
+
 def assign_area(title, areas):
     for a in areas:
         if title_matches(title, a.keyword_list, a.exclude_list):
@@ -79,6 +91,8 @@ def run_search(trigger='manual', days=14, web_only=False, country='', city='', f
 
     terms = search_terms(areas)
     wanted = {c for a in areas for c in a.country_list}
+    if country:
+        wanted &= {country}     # one country chosen: do not ask the sources of the other countries
     place = ', '.join(x for x in (city, {'DE': 'Germany', 'AT': 'Austria', 'CH': 'Switzerland'}.get(country, '')) if x)
     try:
         if not web_only and 'DE' in wanted:
@@ -97,7 +111,7 @@ def run_search(trigger='manual', days=14, web_only=False, country='', city='', f
         except sources.SourceError as e:
             stats['arbeitnow']['error'] = str(e)
         if wanted & {'AT', 'CH'} and not web_only:
-            for kw, _ in terms[:10]:
+            for kw in spread_terms(areas):
                 try:
                     for row in sources.search_eures(kw, countries=[c.lower() for c in wanted & {'AT', 'CH'}]):
                         keep(row, 'eures')
