@@ -63,7 +63,8 @@ def draft(request,id):
 def image(request,id):
     s.draft_for(request.user, id)
     if request.method == 'DELETE': return Response(s.remove_image(id))
-    return Response(s.make_image(id, validated(ImageSerializer, request).get('image_prompt')))
+    v = validated(ImageSerializer, request)
+    return Response(s.make_image(id, v.get('image_prompt'), v.get('ratio'), v.get('theme')))
 
 @endpoint(['POST'])
 def regenerate(request,id):
@@ -96,4 +97,40 @@ def image_file(request, id):
     name = ''.join(ch for ch in str(d.payload.get('title') or 'linkedin-image') if ch.isalnum() or ch in ' _-').strip()[:60] or 'linkedin-image'
     response = FileResponse(open(path, 'rb'), content_type='image/png', as_attachment=request.GET.get('download') == '1', filename=name + '.png')
     response['Cache-Control'] = 'private, no-cache'
+    return response
+
+
+@endpoint(['POST'])
+def assets(request, id):
+    """Upload one brand reference image (a design of the brand) for this project."""
+    from . import brand
+    obj = s.project_for(request.user, id)
+    f = request.FILES.get('file')
+    if not f: return Response({'detail': 'Choose an image file.'}, status=400)
+    items = list(obj.payload.get('assets') or [])
+    try: items.append(brand.add_asset(str(obj.pk), f, items))
+    except ValueError as e: return Response({'detail': str(e)}, status=400)
+    obj.payload = dict(obj.payload, assets=items); obj.save(update_fields=['payload'])
+    return Response(s.project_dict(obj, request.user), status=201)
+
+@endpoint(['DELETE'])
+def asset(request, id, aid):
+    from . import brand
+    obj = s.project_for(request.user, id)
+    items = [a for a in (obj.payload.get('assets') or []) if a['id'] != aid]
+    brand.remove_asset(str(obj.pk), aid)
+    obj.payload = dict(obj.payload, assets=items); obj.save(update_fields=['payload'])
+    return Response(s.project_dict(obj, request.user))
+
+def asset_file(request, id, aid):
+    from django.http import FileResponse, Http404
+    from . import brand
+    if not request.user.is_authenticated: raise Http404
+    try: obj = s.project_for(request.user, id)
+    except s.HTTPException: raise Http404
+    if aid not in {a['id'] for a in (obj.payload.get('assets') or [])}: raise Http404
+    path = brand.asset_path(str(obj.pk), aid)
+    if not path: raise Http404
+    response = FileResponse(open(path, 'rb'), content_type='image/jpeg')
+    response['Cache-Control'] = 'private, max-age=3600'
     return response

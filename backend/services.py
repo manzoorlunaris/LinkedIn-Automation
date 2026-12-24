@@ -4,6 +4,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 from .models import Project, Draft, PageConnection
+from . import brand
 class HTTPException(Exception):
     def __init__(self, status, detail):
         self.status, self.detail = status, detail
@@ -52,7 +53,9 @@ def delete_draft(id:str):
     d.delete(); delete_image_files([id])
 def delete_project(p):
     ids=[str(i) for i in Draft.objects.filter(project=p).values_list('pk',flat=True)]
+    pid=str(p.pk)
     p.delete()  # cascades drafts and the LinkedIn connection (tokens and app credentials)
+    brand.remove_all(pid)
     delete_image_files(ids)
 def project_dict(p,user=None):
     out=dict(p.payload,id=str(p.pk),account_type=p.account_type)
@@ -77,6 +80,18 @@ def ai(endpoint,payload=None):
     req=urllib.request.Request('https://api.openai.com/v1/'+endpoint,data=None if payload is None else json.dumps(payload).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
     try:
         with urllib.request.urlopen(req,timeout=180) as r: return json.load(r)
+    except urllib.error.HTTPError as e: raise HTTPException(502,'AI provider: '+e.read().decode()[:1000])
+    except (OSError,ValueError) as e: raise HTTPException(502,'AI request failed: '+str(e))
+def openai_edit(model,prompt,size,images):
+    """images/edits: new picture from a prompt plus reference images (the brand's own designs)."""
+    key=os.getenv('OPENAI_API_KEY')
+    if not key: raise HTTPException(503,'Set OPENAI_API_KEY in .env (or use Gemini: GEMINI_API_KEY) and restart the backend.')
+    fields={'model':model,'prompt':prompt}
+    if size: fields['size']=size
+    body,ctype=brand.multipart(fields,[('image[]',f'ref{i}.jpg','image/jpeg',b) for i,b in enumerate(images,1)])
+    req=urllib.request.Request('https://api.openai.com/v1/images/edits',data=body,headers={'Authorization':'Bearer '+key,'Content-Type':ctype})
+    try:
+        with urllib.request.urlopen(req,timeout=300) as r: return json.load(r)
     except urllib.error.HTTPError as e: raise HTTPException(502,'AI provider: '+e.read().decode()[:1000])
     except (OSError,ValueError) as e: raise HTTPException(502,'AI request failed: '+str(e))
 # --- Model-agnostic provider selection -------------------------------------------------------
@@ -198,8 +213,9 @@ def generate(id:str,g,replace=None):
         if not posts: raise HTTPException(502,'AI returned invalid draft data')
         post=posts[0]; replace.update(title=str(post['title']),text=str(post['text']),image_prompt=str(post.get('image_prompt','')),image_text=str(post.get('image_text') or ''),sources=urls,status='Draft',scheduled_at=None,updated=now())
         replace.pop('publish_error',None); return save('drafts',replace)
-    for post in posts[:g.count]:
-        d=dict(id=str(uuid.uuid4()),project_id=id,title=str(post['title']),text=str(post['text']),image_prompt=str(post.get('image_prompt','')),image_text=str(post.get('image_text') or ''),image_url='',sources=urls,status='Draft',created=now(),updated=now(),scheduled_at=None,topic=g.topic,cta=g.cta,text_prompt=text_prompt,image_brief=image_brief,language=language)
+    chosen=posts[:g.count]; themes=brand.plan_themes(id,p.get('assets') or [],getattr(g,'theme','auto'),len(chosen))
+    for post,theme in zip(chosen,themes):
+        d=dict(theme=theme,id=str(uuid.uuid4()),project_id=id,title=str(post['title']),text=str(post['text']),image_prompt=str(post.get('image_prompt','')),image_text=str(post.get('image_text') or ''),image_url='',sources=urls,status='Draft',created=now(),updated=now(),scheduled_at=None,topic=g.topic,cta=g.cta,text_prompt=text_prompt,image_brief=image_brief,language=language,ratio=brand.ratio_of(getattr(g,'ratio','1:1')))
         out.append(save('drafts',d))
     if g.image:
         for d in out:
@@ -209,24 +225,36 @@ def generate(id:str,g,replace=None):
     return out
 IMAGE_STYLE=('Style: a polished, modern, premium social media visual for LinkedIn, with professional art direction, clean composition, realistic '
              'lighting and high-end design quality. Not an illustration, cartoon, clip art or flat vector drawing unless the image prompt explicitly asks for it. '
-             'Square 1:1 format, safe margins, no watermark. Do not invent logos, certifications, statistics or claims.')
-def image_prompt_for(p,d,personal):
+             '{fmt} format, safe margins, no watermark. Do not invent logos, certifications, statistics or claims.')
+REFERENCE_NOTE=('The attached images are existing designs of this brand. Create a NEW design for the topic below in exactly the same visual language: the same '
+                'background style and color flow (gradients, glow), the same accent colors, layout structure, headline size and weight, panel and illustration style, '
+                'spacing and footer placement. Do not copy their wording, numbers or content, and do not reproduce any logo.')
+THEMES={'dark':'Theme of this image: DARK. Deep dark (navy) background with light text and bright accents, like the dark reference designs.',
+        'light':'Theme of this image: LIGHT. Bright, light background (white or very light tint, soft brand-color gradient) with dark text and the brand accent colors, like the light reference designs. Do not make it dark.'}
+def image_text_part(p,d,ratio='1:1'):
+    head,foot=str(d.get('image_text','')).strip(),str(p.get('footer','')).strip()
+    if not head and not foot: return 'Do not put any text on the image.'
+    face=('Typography: letterforms like the brand fonts, clear hierarchy' if str(p.get('fonts','')).strip() else 'Typography: modern premium sans-serif (Inter, Montserrat or Helvetica style), bold headline weight, clear hierarchy')
+    out=(f'Render exactly this headline on the image, spelled exactly as given: "{head}". ' if head else '')
+    out+=(f'MANDATORY: this image must contain one small footer line reading exactly "{foot}", centered near the bottom, about {brand.FOOT_MARGIN[brand.ratio_of(ratio)]}% of the image height above the bottom edge so it is never cropped, small but clearly readable. Do not leave the footer out. ' if foot else '')
+    return out+'No other text anywhere. '+face+', high contrast and perfectly legible on mobile, generous margins, text placed on a calm area of the image, brand colors for text or accent shapes.'
+def image_prompt_for(p,d,personal,ratio='1:1',has_refs=False,theme=''):
     cols=palette(p)
-    parts=[(f"LinkedIn visual for the personal profile of {p['name']}." if personal else f"LinkedIn visual for the company page {p['name']}."),IMAGE_STYLE,
+    parts=[(f"LinkedIn visual for the personal profile of {p['name']}." if personal else f"LinkedIn visual for the company page {p['name']}."),IMAGE_STYLE.format(fmt=brand.LABELS[brand.ratio_of(ratio)]),brand.safe_zone(ratio),
+           REFERENCE_NOTE if has_refs else '',
+           THEMES.get(theme,''),
            f"Brand color palette (use these as the dominant color combination, in this order of importance): {', '.join(cols)}." if cols else '',
+           (f"Brand fonts: {p['fonts'].strip()}. Use letterforms that look like these fonts for any text." if str(p.get('fonts','')).strip() else ''),
            (f"Project image prompt (follow it): {p['brand']}" if str(p.get('brand','')).strip() else ''),
            (f"Image prompt from the user (follow it): {d['image_brief']}" if str(d.get('image_brief','')).strip() else ''),
            (f"Visual concept: {d['image_prompt']}" if str(d.get('image_prompt','')).strip() else ''),
-           (f'Render exactly this headline on the image, spelled exactly as given and no other text: "{d["image_text"]}". '
-            'Typography: modern premium sans-serif (Inter, Montserrat or Helvetica style), bold headline weight, clear hierarchy, high contrast and '
-            'perfectly legible on mobile, generous margins, text placed on a calm area of the image, brand colors for text or accent shapes.'
-            if str(d.get('image_text','')).strip() else 'Do not put any text on the image.'),
+           image_text_part(p,d,ratio),
            (f"Any text, heading or label on the image must be in {LANGUAGES[d['language']]}." if d.get('language') in LANGUAGES else ''),
            f"The image accompanies this LinkedIn post: {d['text'][:1200]}"]
     return '\n'.join(x for x in parts if x)
-def gemini_image(prompt):
+def gemini_image(prompt,ratio='1:1'):
     """Gemini image generation (Interactions API). Gemini only returns JPEG here; converted to PNG bytes."""
-    res=gemini_call({'model':model_for('image','gemini'),'input':prompt,'response_format':{'type':'image','mime_type':'image/jpeg','aspect_ratio':'1:1'}})
+    res=gemini_call({'model':model_for('image','gemini'),'input':prompt,'response_format':{'type':'image','mime_type':'image/jpeg','aspect_ratio':brand.GEMINI[brand.ratio_of(ratio)]}})
     data=(res.get('output_image') or {}).get('data')
     if not data:
         for step in res.get('steps',[]):
@@ -251,36 +279,54 @@ def detect_openai_image_model(refresh=False):
         if best is None or rank>best[0]: best=(rank,mid)
     if not best: raise HTTPException(502,'No OpenAI image model is available for this API key. Set OPENAI_IMAGE_MODEL or use IMAGE_PROVIDER=gemini.')
     _OPENAI_IMAGE_MODEL[key]=best[1]; return best[1]
-def openai_image(prompt):
+def openai_image(prompt,ratio='1:1',refs=()):
+    """Returns (png bytes, note). With reference images it uses images/edits; if that is refused it falls back to plain generation and says so in the note."""
     configured=model_for('image','openai')
     model=detect_openai_image_model() if configured.lower()=='auto' else configured
-    def call(model,size=True):
-        body={'model':model,'prompt':prompt}
-        if size: body['size']='1024x1024'
-        return ai('images/generations',body)
-    try: r=call(model)
-    except HTTPException as e:
-        msg=str(e.detail)
-        if 'does not exist' in msg or 'model_not_found' in msg:  # retired or not available for this key: use the newest available one
-            model=detect_openai_image_model(refresh=True); r=call(model)
-        elif '"size"' in msg or "'size'" in msg: r=call(model,size=False)
-        else: raise
-    return to_png(base64.b64decode(r['data'][0]['b64_json']))
+    use_refs,size,refreshed,note=bool(refs),True,False,''
+    for _ in range(5):
+        sz=brand.RATIOS[brand.ratio_of(ratio)][0] if size else None
+        try:
+            if use_refs: r=openai_edit(model,prompt,sz,list(refs))
+            else:
+                body={'model':model,'prompt':prompt}
+                if sz: body['size']=sz
+                r=ai('images/generations',body)
+            break
+        except HTTPException as e:
+            msg=str(e.detail)
+            if ('does not exist' in msg or 'model_not_found' in msg) and not refreshed: model=detect_openai_image_model(refresh=True); refreshed=True  # retired or not available for this key: use the newest available one
+            elif ('"size"' in msg or "'size'" in msg) and size: size=False
+            elif use_refs: use_refs=False; note='Reference images could not be used ('+msg[:160].replace('\n',' ')+'). The image was made without them.'
+            else: raise
+    else: raise HTTPException(502,'OpenAI image request failed')
+    return to_png(base64.b64decode(r['data'][0]['b64_json'])),note
 def to_png(raw):
     """Gemini returns JPEG; drafts store PNG (download, publishing and removal use <id>.png)."""
     if raw[:8]==b'\x89PNG\r\n\x1a\n': return raw
     from io import BytesIO
     from PIL import Image
     out=BytesIO(); Image.open(BytesIO(raw)).convert('RGB').save(out,'PNG',optimize=True); return out.getvalue()
-def make_image(id:str,image_brief=None):
+def make_image(id:str,image_brief=None,ratio=None,theme=None):
     d=get('drafts',id); p=get('projects',d['project_id'])
     if d['status'] not in ('Draft','Review'): raise HTTPException(409,'Return to review before editing')
     if image_brief is not None: d['image_brief']=image_brief
+    if ratio: d['ratio']=brand.ratio_of(ratio)
+    if theme in ('dark','light'): d['theme']=theme
+    elif theme=='none': d['theme']=''
+    theme=d.get('theme') or ''
+    ratio=brand.ratio_of(d.get('ratio'))
     personal=Project.objects.values_list('account_type',flat=True).get(pk=d['project_id'])=='personal'
-    prompt=image_prompt_for(p,d,personal)
-    if provider('image')=='openai': raw=openai_image(prompt)
-    else: raw=gemini_image(prompt)
-    (DATA/'images').mkdir(parents=True, exist_ok=True); (DATA/'images'/f'{id}.png').write_bytes(raw); d.update(image_url=f'/images/{id}.png',updated=now(),status='Draft'); d.pop('image_error',None); return save('drafts',d)
+    refs=brand.reference_images(d['project_id'],p.get('assets') or [],ratio,theme) if provider('image')=='openai' else []
+    prompt=image_prompt_for(p,d,personal,ratio,bool(refs),theme)
+    note=''
+    if provider('image')=='openai': raw,note=openai_image(prompt,ratio,refs)
+    else: raw=gemini_image(prompt) if ratio=='1:1' else gemini_image(prompt,ratio)
+    raw=brand.to_ratio(raw,ratio)
+    (DATA/'images').mkdir(parents=True, exist_ok=True); (DATA/'images'/f'{id}.png').write_bytes(raw); d.update(image_url=f'/images/{id}.png',updated=now(),status='Draft'); d.pop('image_error',None)
+    if note: d['image_note']=note
+    else: d.pop('image_note',None)
+    return save('drafts',d)
 def regenerate(id:str):
     d=get('drafts',id)
     if d['status'] not in ('Draft','Review'): raise HTTPException(409,'Return to review before editing')

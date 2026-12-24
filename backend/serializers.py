@@ -12,6 +12,8 @@ class ProjectSerializer(serializers.Serializer):
     # Brand palette; the first color is the primary one and is mirrored into `color` for compatibility.
     colors = serializers.ListField(child=serializers.RegexField(r'^#[0-9a-fA-F]{6}$'), required=False, max_length=8)
     audience = serializers.CharField(default='', allow_blank=True)
+    fonts = serializers.CharField(default='', allow_blank=True, max_length=300)
+    footer = serializers.CharField(default='', allow_blank=True, max_length=80)
     tone = serializers.CharField(default='', allow_blank=True)
     # Only used on create; the account type of an existing project never changes.
     account_type = serializers.ChoiceField(choices=['personal','company'], default='company')
@@ -23,8 +25,12 @@ class GenerateSerializer(serializers.Serializer):
     text_prompt = serializers.CharField(default='', allow_blank=True, max_length=4000)
     image_prompt = serializers.CharField(default='', allow_blank=True, max_length=4000)
     language = serializers.ChoiceField(choices=['', 'en', 'de'], default='')
+    ratio = serializers.ChoiceField(choices=['1:1', '4:5', '1.91:1', '16:9'], default='1:1')
+    theme = serializers.ChoiceField(choices=['auto', 'dark', 'light'], default='auto')
 class ImageSerializer(serializers.Serializer):
     image_prompt = serializers.CharField(required=False, allow_blank=True, max_length=4000)
+    ratio = serializers.ChoiceField(choices=['1:1', '4:5', '1.91:1', '16:9'], required=False)
+    theme = serializers.ChoiceField(choices=['dark', 'light', 'none'], required=False)
 class EditSerializer(serializers.Serializer):
     title = serializers.CharField()
     text = serializers.CharField()

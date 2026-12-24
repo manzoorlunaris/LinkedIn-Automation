@@ -1417,3 +1417,256 @@ class SharedProjectConnectionTests(Base):
         self.assertIsNone(conn_for(self.project, self.bob))
         self.as_user(self.alice).delete(f'/api/projects/{self.project.pk}/page')       # alice disconnecting leaves mine alone
         self.assertEqual(conn_for(self.project, self.manager).organization_id, '555')
+
+
+class BrandAssetTests(Base):
+    """Reference images, fonts, footer and the image format (aspect ratio) of generated pictures."""
+
+    def png(self, size=(1080, 1350), color=(10, 37, 64)):
+        from io import BytesIO
+        from PIL import Image
+        b = BytesIO(); Image.new('RGB', size, color).save(b, 'PNG'); return b.getvalue()
+
+    def upload(self, client=None, data=None, name='post.png', project=None):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        return (client or self.client).post(f'/api/projects/{(project or self.project).pk}/assets', {'file': SimpleUploadedFile(name, data or self.png(), content_type='image/png')}, format='multipart')
+
+    def test_upload_list_serve_and_delete(self):
+        r = self.upload()
+        self.assertEqual(r.status_code, 201, r.content)
+        a = r.json()['assets'][0]
+        self.assertEqual((a['w'], a['h'], a['name']), (1080, 1350, 'post.png'))
+        f = self.client.get(f"/api/projects/{self.project.pk}/assets/{a['id']}/file")
+        self.assertEqual((f.status_code, f['Content-Type']), (200, 'image/jpeg'))
+        self.assertEqual(self.client.get('/api/projects').json()[0]['assets'][0]['id'], a['id']) if len(self.client.get('/api/projects').json()) == 1 else None
+        d = self.client.delete(f"/api/projects/{self.project.pk}/assets/{a['id']}")
+        self.assertEqual(d.json()['assets'], [])
+        self.assertEqual(self.client.get(f"/api/projects/{self.project.pk}/assets/{a['id']}/file").status_code, 404)
+
+    def test_bad_files_limit_and_access(self):
+        self.assertEqual(self.upload(data=b'not an image').status_code, 400)
+        self.assertEqual(self.client.post(f'/api/projects/{self.project.pk}/assets', {}, format='multipart').status_code, 400)
+        mine = self.personal_project(self.alice)
+        a = self.upload(self.as_user(self.alice), project=mine).json()['assets'][0]
+        self.assertEqual(self.as_user(self.bob).get(f"/api/projects/{mine.pk}/assets/{a['id']}/file").status_code, 404)    # another user's project
+        self.assertEqual(self.upload(self.as_user(self.bob), project=mine).status_code, 404)
+        self.assertEqual(self.as_user(self.bob).delete(f"/api/projects/{mine.pk}/assets/{a['id']}").status_code, 404)
+        from backend import brand
+        with patch.object(brand, 'MAX_ASSETS', 2):
+            self.upload(project=mine, client=self.as_user(self.alice))
+            self.assertEqual(self.upload(project=mine, client=self.as_user(self.alice)).status_code, 400)
+
+    def test_fonts_footer_saved_and_assets_survive_project_edit(self):
+        self.upload()
+        r = self.client.put(f'/api/projects/{self.project.pk}', {'name': 'FahrQube', 'fonts': 'Inter Tight, Space Grotesk', 'footer': 'lunarisflow.com'}, format='json').json()
+        self.assertEqual((r['fonts'], r['footer'], len(r['assets'])), ('Inter Tight, Space Grotesk', 'lunarisflow.com', 1))
+
+    def test_final_sizes_for_every_format(self):
+        from io import BytesIO
+        from PIL import Image
+        from backend import brand
+        for ratio, size in [('1:1', (1024, 1024)), ('4:5', (1024, 1280)), ('1.91:1', (1200, 627)), ('16:9', (1280, 720))]:
+            src = (1024, 1024) if brand.RATIOS[ratio][0] == '1024x1024' else (1024, 1536) if brand.RATIOS[ratio][0] == '1024x1536' else (1536, 1024)
+            self.assertEqual(Image.open(BytesIO(brand.to_ratio(self.png(src), ratio))).size, size, ratio)
+        self.assertEqual(brand.to_ratio(b'PNG', '4:5'), b'PNG')
+        self.assertEqual(brand.ratio_of('nonsense'), '1:1')
+
+    def post_with_ratio(self, ratio):
+        d = self.client.post(f'/api/projects/{self.project.pk}/generate', {'ratio': ratio}, format='json')
+        return d
+
+    def openai_run(self, handler, ratio='4:5', refs=2):
+        import base64
+        from backend import services
+        for _ in range(refs): self.upload()
+        calls = []
+        class R:
+            def __init__(s, body): s.body = body
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s, *a): return json.dumps(s.body).encode()
+        def urlopen(req, timeout=0):
+            calls.append((req.full_url, dict(req.header_items()), req.data))
+            return R(handler(req))
+        text = {'output': [{'content': [{'type': 'output_text', 'text': json.dumps({'posts': [{'title': 'T', 'text': 'B', 'image_text': 'We are hiring'}]})}]}]}
+        img = {'data': [{'b64_json': base64.b64encode(self.png((1024, 1536))).decode()}]}
+        def route(req):
+            if req.full_url.endswith('/responses'): return text
+            return handler(req, img)
+        self.project.refresh_from_db()
+        self.project.payload.update(web_search=False, fonts='Inter Tight', footer='lunarisflow.com'); self.project.save()
+        services._OPENAI_IMAGE_MODEL.clear()
+        with patch('backend.services.urllib.request.urlopen', lambda req, timeout=0: (calls.append((req.full_url, dict(req.header_items()), req.data)) or R(route(req)))), \
+                patch.dict('os.environ', {'OPENAI_API_KEY': 'sk', 'GEMINI_API_KEY': '', 'TEXT_PROVIDER': 'openai', 'IMAGE_PROVIDER': 'openai', 'OPENAI_IMAGE_MODEL': 'gpt-image-1'}):
+            r = self.client.post(f'/api/projects/{self.project.pk}/generate', {'image': True, 'ratio': ratio}, format='json')
+        return r, calls
+
+    def test_openai_uses_reference_images_ratio_and_brand_prompt(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.conf import settings
+        r, calls = self.openai_run(lambda req, img: img)
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()[0]
+        edit = [c for c in calls if c[0].endswith('/images/edits')]
+        self.assertEqual(len(edit), 1)
+        self.assertTrue(edit[0][1]['Content-type'].startswith('multipart/form-data; boundary='))
+        body = edit[0][2]
+        self.assertEqual(body.count(b'name="image[]"'), 2)
+        self.assertIn(b'1024x1536', body)
+        for word in (b'Inter Tight', b'lunarisflow.com', b'We are hiring', b'Portrait 4:5', b'middle 80%', b'existing designs of this brand'):
+            self.assertIn(word, body)
+        self.assertEqual(d['ratio'], '4:5'); self.assertNotIn('image_note', d)
+        path = settings.MEDIA_ROOT / f"{d['id']}.png"
+        try: self.assertEqual(Image.open(BytesIO(path.read_bytes())).size, (1024, 1280))
+        finally: path.unlink(missing_ok=True)
+
+    def test_without_reference_images_plain_generation_is_used(self):
+        from django.conf import settings
+        r, calls = self.openai_run(lambda req, img: img, ratio='1.91:1', refs=0)
+        gen = [c for c in calls if c[0].endswith('/images/generations')]
+        self.assertEqual(len(gen), 1); self.assertEqual(json.loads(gen[0][2])['size'], '1536x1024')
+        self.assertNotIn('existing designs', json.loads(gen[0][2])['prompt'])
+        (settings.MEDIA_ROOT / f"{r.json()[0]['id']}.png").unlink(missing_ok=True)
+
+    def test_refused_edit_falls_back_and_says_so(self):
+        from django.conf import settings
+        def handler(req, img):
+            import io, urllib.error
+            if req.full_url.endswith('/images/edits'):
+                raise urllib.error.HTTPError(req.full_url, 400, 'bad', {}, io.BytesIO(b'{"error":{"message":"edits not allowed for this key"}}'))
+            return img
+        r, calls = self.openai_run(handler, ratio='16:9')
+        d = r.json()[0]
+        self.assertEqual(r.status_code, 201); self.assertTrue(d['image_url'])
+        self.assertIn('Reference images could not be used', d['image_note'])
+        self.assertEqual([c[0].rsplit('/', 1)[1] for c in calls], ['responses', 'edits', 'generations'])
+        (settings.MEDIA_ROOT / f"{d['id']}.png").unlink(missing_ok=True)
+
+    def test_image_endpoint_changes_format_and_regenerate_keeps_it(self):
+        from django.conf import settings
+        r, _ = self.openai_run(lambda req, img: img, ratio='1:1', refs=0)
+        d = r.json()[0]
+        seen = []
+        def fake(prompt, ratio='1:1', refs=()):
+            seen.append(ratio); return self.png((1536, 1024)), ''
+        with patch('backend.services.openai_image', fake), patch.dict('os.environ', {'OPENAI_API_KEY': 'sk', 'IMAGE_PROVIDER': 'openai'}):
+            self.client.post(f"/api/drafts/{d['id']}/image", {'ratio': '16:9'}, format='json')
+            self.client.post(f"/api/drafts/{d['id']}/image", {}, format='json')
+            bad = self.client.post(f"/api/drafts/{d['id']}/image", {'ratio': '3:7'}, format='json')
+        self.assertEqual(seen, ['16:9', '16:9']); self.assertEqual(bad.status_code, 400)
+        (settings.MEDIA_ROOT / f"{d['id']}.png").unlink(missing_ok=True)
+
+    def test_gemini_gets_the_aspect_ratio(self):
+        from backend import services
+        sent = []
+        with patch('backend.services.gemini_call', lambda body: sent.append(body) or {'output_image': {'data': __import__('base64').b64encode(jpeg_bytes()).decode()}}):
+            services.gemini_image('P', '4:5'); services.gemini_image('P', '1.91:1'); services.gemini_image('P')
+        self.assertEqual([b['response_format']['aspect_ratio'] for b in sent], ['4:5', '16:9', '1:1'])
+
+    def test_deleting_project_removes_reference_images(self):
+        from backend import brand
+        mine = self.personal_project(self.alice)
+        a = self.upload(self.as_user(self.alice), project=mine).json()['assets'][0]
+        self.assertTrue(brand.asset_path(str(mine.pk), a['id']))
+        self.assertEqual(self.as_user(self.alice).delete(f'/api/projects/{mine.pk}').status_code, 204)
+        self.assertFalse(brand.folder(str(mine.pk)).exists())
+
+    def test_generate_rejects_unknown_ratio(self):
+        self.assertEqual(self.post_with_ratio('2:1').status_code, 400)
+
+
+class ThemeAndFooterTests(Base):
+    """Dark and light references are never mixed up or favoured by upload order; the footer is demanded in every image prompt."""
+    DARK, LIGHT = (10, 24, 42), (238, 244, 250)
+    png, upload = BrandAssetTests.png, BrandAssetTests.upload
+
+    def setUp(self):
+        super().setUp()
+        shades = [(10 + 4 * i, 24, 42) for i in range(5)] + [(238, 244, 250), (230, 240, 248)]           # dark ones uploaded first, like in real life; all different
+        for c in shades:
+            self.upload(data=self.png(color=c))
+        self.project.refresh_from_db()
+        self.project.payload.update(web_search=False, footer='lunarisflow.com'); self.project.save()
+
+    def assets(self):
+        self.project.refresh_from_db(); return self.project.payload['assets']
+
+    def test_tone_detection_and_theme_plan(self):
+        from backend import brand
+        pid = str(self.project.pk); assets = self.assets()
+        self.assertEqual(sorted(brand.tones(pid, assets).values()), ['dark'] * 5 + ['light'] * 2)
+        self.assertEqual(brand.plan_themes(pid, assets, 'dark', 3), ['dark'] * 3)
+        auto = brand.plan_themes(pid, assets, 'auto', 5)
+        self.assertEqual(set(auto), {'dark', 'light'}); self.assertTrue(all(a != b for a, b in zip(auto, auto[1:])))   # alternates
+        self.assertEqual(brand.plan_themes(pid, assets[:5], 'auto', 3), [''] * 3)                       # only dark uploaded: no theme forced
+
+    def test_references_follow_the_theme_and_ignore_upload_order(self):
+        from backend import brand
+        from io import BytesIO
+        from PIL import Image
+        pid = str(self.project.pk); assets = self.assets()
+        def tones(refs): return {brand.tone_of(BytesIO(r)) for r in refs}
+        for theme, want in (('light', 'light'), ('dark', 'dark')):
+            refs = brand.reference_images(pid, assets, '4:5', theme)
+            self.assertEqual(tones(refs), {want}); self.assertEqual(len(refs), 2 if theme == 'light' else 4)
+        runs = [frozenset(brand.reference_images(pid, assets[:5], '4:5', 'dark')) for _ in range(80)]
+        self.assertGreater(len(set(runs)), 1)                                         # not always the same 4 images
+        self.assertEqual(len(set().union(*runs)), 5)                                  # every uploaded image gets used, not only the first ones
+
+    def run_generate(self, ratio='4:5', theme='auto', count=4):
+        from django.conf import settings
+        sent = []
+        def fake(prompt, ratio='1:1', refs=()):
+            sent.append((prompt, ratio, list(refs))); return self.png((1024, 1536)), ''
+        posts = {'posts': [{'title': f'T{i}', 'text': 'B', 'image_text': f'Headline {i}'} for i in range(count)]}
+        text = {'output': [{'content': [{'type': 'output_text', 'text': json.dumps(posts)}]}]}
+        class R:
+            def __init__(s, b): s.b = b
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s, *a): return json.dumps(s.b).encode()
+        with patch('backend.services.urllib.request.urlopen', lambda req, timeout=0: R(text)), patch('backend.services.openai_image', fake), \
+                patch.dict('os.environ', {'OPENAI_API_KEY': 'sk', 'GEMINI_API_KEY': '', 'TEXT_PROVIDER': 'openai', 'IMAGE_PROVIDER': 'openai'}):
+            r = self.client.post(f'/api/projects/{self.project.pk}/generate', {'image': True, 'count': count, 'ratio': ratio, 'theme': theme}, format='json')
+        self.assertEqual(r.status_code, 201, r.content)
+        for d in r.json(): (settings.MEDIA_ROOT / f"{d['id']}.png").unlink(missing_ok=True)
+        return r.json(), sent
+
+    def test_auto_mixes_dark_and_light_and_matches_references(self):
+        from backend import brand
+        from io import BytesIO
+        drafts, sent = self.run_generate(count=4)
+        themes = [d['theme'] for d in drafts]
+        self.assertEqual(set(themes), {'dark', 'light'}); self.assertTrue(all(a != b for a, b in zip(themes, themes[1:])))
+        for d, (prompt, ratio, refs) in zip(drafts, sent):
+            self.assertEqual({brand.tone_of(BytesIO(x)) for x in refs}, {d['theme']})              # references of the same look only
+            self.assertIn('Theme of this image: ' + d['theme'].upper(), prompt)
+
+    def test_chosen_theme_is_kept_for_all_posts_and_on_regenerate(self):
+        drafts, sent = self.run_generate(theme='light', count=3)
+        self.assertEqual({d['theme'] for d in drafts}, {'light'})
+        self.assertTrue(all('Theme of this image: LIGHT' in s[0] for s in sent))
+        from django.conf import settings
+        with patch('backend.services.openai_image', lambda prompt, ratio='1:1', refs=(): (sent.append((prompt, ratio, list(refs))) or (self.png((1024, 1536)), ''))), \
+                patch.dict('os.environ', {'OPENAI_API_KEY': 'sk', 'IMAGE_PROVIDER': 'openai'}):
+            self.client.post(f"/api/drafts/{drafts[0]['id']}/image", {'theme': 'dark'}, format='json')
+            self.client.post(f"/api/drafts/{drafts[0]['id']}/image", {}, format='json')
+        self.assertTrue(all('Theme of this image: DARK' in s[0] for s in sent[-2:]))                 # new choice sticks on the next regenerate
+        for d in drafts: (settings.MEDIA_ROOT / f"{d['id']}.png").unlink(missing_ok=True)
+
+    def test_footer_is_demanded_in_every_image_inside_the_safe_area(self):
+        for ratio, margin in (('1:1', 6), ('4:5', 13), ('1.91:1', 17), ('16:9', 13)):
+            _, sent = self.run_generate(ratio=ratio, count=3)
+            self.assertEqual(len(sent), 3)
+            for prompt, r, _ in sent:
+                self.assertIn('MANDATORY', prompt); self.assertIn('"lunarisflow.com"', prompt)
+                self.assertIn(f'about {margin}% of the image height above the bottom edge', prompt)
+                self.assertNotIn('at the bottom edge reading', prompt)
+        self.project.refresh_from_db(); self.project.payload['footer'] = ''; self.project.save()
+        _, sent = self.run_generate(count=1)
+        self.assertNotIn('footer line', sent[0][0])
+
+    def test_generate_rejects_unknown_theme(self):
+        r = self.client.post(f'/api/projects/{self.project.pk}/generate', {'theme': 'blue'}, format='json')
+        self.assertEqual(r.status_code, 400)
