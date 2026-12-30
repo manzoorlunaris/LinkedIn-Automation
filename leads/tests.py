@@ -1176,3 +1176,20 @@ class SchedulerTests(Base):
         from django.apps import apps as dj_apps
         mod.stop_auto(dj_apps, None)
         self.assertFalse(LeadSettings.get().auto_search)
+
+
+class RegenerateApprovedTests(Base):
+    job = WaitingListTests.job
+    kick = WaitingListTests.kick
+
+    def test_regenerate_replaces_an_approved_email(self):
+        LeadSettings.objects.update(max_open_drafts=5)
+        j = self.job(1)
+        self.kick()
+        e = OutreachEmail.objects.get(job=j)
+        self.client.post(f'/api/leads/emails/{e.id}/transition', {'status': 'Approved'}, format='json')
+        with mock.patch('leads.netutil.safe_get', side_effect=netutil.UnsafeURL('x')), mock.patch('leads.llm.complete_json', side_effect=fake_ai), \
+                mock.patch('leads.llm.ready', return_value=True):
+            pipeline.process_job(j.id)
+        self.assertEqual(OutreachEmail.objects.filter(job=j, status__in=['Draft', 'Approved']).count(), 1)
+        self.assertEqual(OutreachEmail.objects.get(pk=e.id).status, 'Discarded')

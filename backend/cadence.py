@@ -43,8 +43,13 @@ def tick():
         try:
             if candidate:publish_draft(candidate.pk)
             elif cfg.get('generate'):generate(str(p.pk),SimpleNamespace(topic='',cta='',count=1,image=cfg.get('image',False)))
-        except Exception as e: print('Cadence slot failed:',p.pk,type(e).__name__,flush=True)
-    for d in Draft.objects.all():
+        except Exception as e:
+            print('Cadence slot failed:',p.pk,type(e).__name__,flush=True)
+            if candidate:  # show the reason on the draft, so it does not fail silently every slot
+                fresh=Draft.objects.filter(pk=candidate.pk).values_list('payload',flat=True).first() or {}
+                msg='Not published: '+str(e)[:250]
+                if fresh.get('status')=='Approved' and fresh.get('publish_error')!=msg: Draft.objects.filter(pk=candidate.pk,payload=fresh).update(payload=dict(fresh,publish_error=msg))
+    for d in Draft.objects.filter(payload__status='Scheduled'):
         data=d.payload
         if data.get('status')=='Scheduled' and data.get('scheduled_at') and datetime.fromisoformat(data['scheduled_at'])<=now:
             try:publish_draft(d.pk)

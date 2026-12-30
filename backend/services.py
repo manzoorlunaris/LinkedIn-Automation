@@ -323,6 +323,9 @@ def make_image(id:str,image_brief=None,ratio=None,theme=None):
     if provider('image')=='openai': raw,note=openai_image(prompt,ratio,refs)
     else: raw=gemini_image(prompt) if ratio=='1:1' else gemini_image(prompt,ratio)
     raw=brand.to_ratio(raw,ratio)
+    fresh=get('drafts',id)  # the person may have edited the text while the image was being made: keep those edits
+    if fresh['status'] not in ('Draft','Review'): raise HTTPException(409,'The draft changed while the image was being made. Open it again and retry.')
+    fresh.update({k:d[k] for k in ('image_brief','ratio','theme') if k in d}); d=fresh
     (DATA/'images').mkdir(parents=True, exist_ok=True); (DATA/'images'/f'{id}.png').write_bytes(raw); d.update(image_url=f'/images/{id}.png',updated=now(),status='Draft'); d.pop('image_error',None)
     if note: d['image_note']=note
     else: d.pop('image_note',None)
@@ -354,3 +357,11 @@ def transition(id:str,t,user=None):
         d['page_revision']=c.revision if c else None
     if t.status!='Published': d.pop('publish_error',None)
     d.update(status=t.status,scheduled_at=t.scheduled_at if t.status=='Scheduled' else None,updated=now()); return save('drafts',d)
+
+def resolve_uncertain(id:str,outcome:str):
+    """A post stuck in 'Publishing' (LinkedIn did not answer): the person checks LinkedIn and says what happened."""
+    d=get('drafts',id)
+    if d['status']!='Publishing': raise HTTPException(409,'Only a post with an uncertain publishing outcome can be resolved.')
+    if outcome=='published': d.update(status='Published',scheduled_at=None,updated=now(),resolved_by_hand=True)
+    else: d.update(status='Approved',scheduled_at=None,updated=now())
+    d.pop('publish_error',None); return save('drafts',d)

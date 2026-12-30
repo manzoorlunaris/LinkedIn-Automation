@@ -79,6 +79,13 @@ def transition(request,id):
     return Response(s.transition(id, SimpleNamespace(**data), request.user))
 
 
+@endpoint(['POST'])
+def resolve(request,id):
+    s.draft_for(request.user, id)
+    outcome=str(request.data.get('outcome') or '')
+    if outcome not in ('published','not_published'): return Response({'detail':'Choose published or not_published.'},status=400)
+    return Response(s.resolve_uncertain(id,outcome))
+
 @endpoint(['GET'])
 def ai_config(request):
     """Active AI providers/models for the Settings page (no keys)."""

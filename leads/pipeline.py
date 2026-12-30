@@ -227,7 +227,7 @@ def process_job(job_id, auto=False):
         job.language, job.skip_reason = lang, ''
         info = {'source': job.source, 'source_label': SOURCE_LABELS.get(job.source, job.source)}
         with transaction.atomic():
-            OutreachEmail.objects.filter(job=job, status='Draft').update(status='Discarded')
+            OutreachEmail.objects.filter(job=job, status__in=['Draft', 'Approved']).update(status='Discarded')   # a regenerated email replaces the open one, also an approved one
             OutreachEmail.objects.create(job=job, company=company, contact=contact, to_email=to_email, to_name=to_name, subject=subject, body=body,
                                          language=lang, warnings=warnings + more, model_info=llm.model_info(), **info)
         if job.status in ('New', 'Researched'):

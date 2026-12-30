@@ -12,6 +12,7 @@ urlpatterns = [
     re_path(r'^api/drafts/(?P<id>[^/]+)/?$', views.draft),
     re_path(r'^api/drafts/(?P<id>[^/]+)/image/?$', views.image),
     re_path(r'^api/drafts/(?P<id>[^/]+)/transition/?$', views.transition),
+    re_path(r'^api/drafts/(?P<id>[^/]+)/resolve/?$', views.resolve),
     re_path(r'^api/drafts/(?P<id>[^/]+)/regenerate/?$', views.regenerate),
     re_path(r'^api/ai/config/?$', views.ai_config),
     # Generated images: authenticated and per-project, independent of DEBUG (replaces static() media serving).

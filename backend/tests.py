@@ -1670,3 +1670,66 @@ class ThemeAndFooterTests(Base):
     def test_generate_rejects_unknown_theme(self):
         r = self.client.post(f'/api/projects/{self.project.pk}/generate', {'theme': 'blue'}, format='json')
         self.assertEqual(r.status_code, 400)
+
+
+class AuditFixTests(Base):
+    """v25: edits made while an image is generated are kept; cadence failures are shown on the draft; the scheduler only looks at scheduled drafts."""
+    def draft(self, status='Draft', **kw):
+        d = Draft(project=self.project)
+        d.payload = dict(id=str(d.id), project_id=str(self.project.pk), title='T', text='Original text', image_prompt='', image_url='', sources=[], status=status, created=timezone.now().isoformat(), updated=timezone.now().isoformat(), **kw)
+        d.save(); return d
+
+    def test_edit_during_image_generation_is_kept(self):
+        d = self.draft()
+        def slow_openai(prompt, ratio='1:1', refs=()):
+            # the person edits the text while the image is being made
+            fresh = Draft.objects.get(pk=d.pk); fresh.payload['text'] = 'Edited meanwhile'; fresh.save()
+            from PIL import Image; from io import BytesIO
+            out = BytesIO(); Image.new('RGB', (64, 64), (20, 20, 80)).save(out, 'PNG'); return out.getvalue(), ''
+        with patch.dict('os.environ', {'IMAGE_PROVIDER': 'openai', 'OPENAI_API_KEY': 'k'}), patch('backend.services.openai_image', side_effect=slow_openai):
+            r = self.client.post(f'/api/drafts/{d.pk}/image', {'ratio': '1:1'}, format='json')
+        self.assertEqual(r.status_code, 200, r.content)
+        data = Draft.objects.get(pk=d.pk).payload
+        self.assertEqual(data['text'], 'Edited meanwhile'); self.assertTrue(data['image_url'])
+        from django.conf import settings
+        (settings.BASE_DIR / 'data' / 'images' / f'{d.pk}.png').unlink(missing_ok=True)
+
+    def test_cadence_failure_is_visible_on_the_draft(self):
+        self.company_connection()
+        d = self.approved_draft(self.project, revision='old-revision')   # the connection changed after approval
+        self.project.payload['cadence'] = {'interval': 1, 'times': ['09:00'], 'timezone': 'UTC', 'enabled': True, 'generate': False, 'image': False, 'anchor': '2020-01-01', 'next_run': '2020-01-01T09:00:00+00:00'}
+        self.project.save()
+        cadence.tick()
+        data = Draft.objects.get(pk=d.pk).payload
+        self.assertEqual(data['status'], 'Approved'); self.assertIn('Reapprove', data['publish_error'])
+
+    def test_scheduler_ignores_other_statuses(self):
+        d = self.draft(status='Draft', scheduled_at=(timezone.now() - timedelta(hours=1)).isoformat())
+        with patch('backend.cadence.publish_draft') as pub:
+            cadence.tick(); pub.assert_not_called()
+
+
+class ResolveUncertainTests(Base):
+    def stuck(self):
+        d = Draft(project=self.project)
+        d.payload = dict(id=str(d.id), project_id=str(self.project.pk), title='T', text='x', image_url='', sources=[], status='Publishing', publish_error='uncertain', created=timezone.now().isoformat(), updated=timezone.now().isoformat())
+        d.save(); return d
+
+    def test_mark_published_and_not_published(self):
+        d = self.stuck()
+        r = self.client.post(f'/api/drafts/{d.pk}/resolve', {'outcome': 'published'}, format='json')
+        self.assertEqual(r.status_code, 200); self.assertEqual(Draft.objects.get(pk=d.pk).payload['status'], 'Published')
+        self.assertNotIn('publish_error', Draft.objects.get(pk=d.pk).payload)
+        d2 = self.stuck()
+        self.assertEqual(self.client.post(f'/api/drafts/{d2.pk}/resolve', {'outcome': 'not_published'}, format='json').json()['status'], 'Approved')
+
+    def test_only_for_stuck_posts_and_valid_outcome(self):
+        d = self.stuck()
+        self.assertEqual(self.client.post(f'/api/drafts/{d.pk}/resolve', {'outcome': 'x'}, format='json').status_code, 400)
+        self.client.post(f'/api/drafts/{d.pk}/resolve', {'outcome': 'published'}, format='json')
+        self.assertEqual(self.client.post(f'/api/drafts/{d.pk}/resolve', {'outcome': 'published'}, format='json').status_code, 409)
+
+    def test_other_users_cannot_resolve(self):
+        p = self.personal_project(self.alice); d = Draft(project=p)
+        d.payload = dict(id=str(d.id), project_id=str(p.pk), status='Publishing', text='x', title='T'); d.save()
+        self.assertEqual(self.as_user(self.bob).post(f'/api/drafts/{d.pk}/resolve', {'outcome': 'published'}, format='json').status_code, 404)
