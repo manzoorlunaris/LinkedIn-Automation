@@ -164,7 +164,7 @@ class IsolationAndOwnershipTests(Base):
         r = alice.post(f"/api/drafts/{d['id']}/image")
         self.assertEqual(r.status_code, 200)
         prompt = gem.call_args[0][0]
-        self.assertIn('Project image prompt (follow it): Alice personal style', prompt); self.assertIn('#112233', prompt)
+        self.assertIn('Project image prompt: Alice personal style', prompt); self.assertIn('#112233', prompt)
         r = alice.delete(f"/api/drafts/{d['id']}/image")
         self.assertEqual(r.json()['image_url'], ''); self.assertEqual(r.json()['status'], 'Draft')
 
@@ -1733,3 +1733,58 @@ class ResolveUncertainTests(Base):
         p = self.personal_project(self.alice); d = Draft(project=p)
         d.payload = dict(id=str(d.id), project_id=str(p.pk), status='Publishing', text='x', title='T'); d.save()
         self.assertEqual(self.as_user(self.bob).post(f'/api/drafts/{d.pk}/resolve', {'outcome': 'published'}, format='json').status_code, 404)
+
+
+class RecolorTests(Base):
+    def test_palette_overrides_reference_colors(self):
+        from . import services as sv
+        p = dict(self.project.payload, colors=['#112233', '#ff8800'], footer='example.de', fonts='Inter')
+        pr = sv.image_prompt_for(p, {'text': 'x', 'image_text': 'Head'}, False, '1:1', True, 'dark')
+        self.assertIn('NOT their colors', pr); self.assertIn('#112233', pr); self.assertIn('example.de', pr); self.assertIn('Inter', pr)
+        self.assertNotIn('NOT their colors', sv.image_prompt_for(dict(p, colors=[], color=''), {'text': 'x'}, False, '1:1', True, 'dark'))
+
+
+class PaletteRuleTests(Base):
+    def prompt(self, cols, theme):
+        from . import services as sv
+        return sv.image_prompt_for(dict(self.project.payload, colors=cols), {'text': 'x'}, False, '1:1', True, theme)
+
+    def test_dark_and_light_roles(self):
+        pr = self.prompt(['#6d28d9', '#ffffff', '#9ca3af', '#1e1b4b'], 'dark')
+        self.assertIn('ONLY these exact colors', pr); self.assertIn('Dark palette colors: #1e1b4b.', pr); self.assertIn('Light palette colors: #ffffff', pr)
+        self.assertIn('no black, no white or grey unless', pr); self.assertIn('chromatic-aberration', pr); self.assertIn('DARK palette colors', pr)
+        self.assertNotIn('navy', pr)
+
+    def test_no_dark_color_never_black(self):
+        pr = self.prompt(['#a78bfa', '#ffffff'], 'dark')
+        self.assertIn('darkest palette color, never black', pr)
+        self.assertIn('the lightest palette color', self.prompt(['#1e1b4b', '#6d28d9'], 'light'))
+
+
+class PriorityInstructionTests(Base):
+    def prompt(self, brand='', brief='', text='', foot=''):
+        from . import services as sv
+        p = dict(self.project.payload, brand=brand, footer=foot, colors=['#1e1b4b', '#ffffff'])
+        return sv.image_prompt_for(p, {'text': 'Post body', 'image_brief': brief, 'image_text': text}, False, '1:1', False, 'dark')
+
+    def test_user_rules_come_last_and_override(self):
+        pr = self.prompt(brand='Do not add any text on the image.', foot='x.de')
+        self.assertIn('PRIORITY INSTRUCTIONS', pr); self.assertTrue(pr.rstrip().endswith('Do not add any text on the image.'))
+        self.assertIn('unless the PRIORITY INSTRUCTIONS below forbid text', pr)
+        self.assertLess(pr.index('footer line reading'), pr.index('PRIORITY INSTRUCTIONS'))
+
+    def test_box_instruction_and_both_prompts(self):
+        pr = self.prompt(brand='Add a box with the text Free demo.', brief='Use a purple glow.')
+        self.assertIn('Project image prompt: Add a box with the text Free demo.', pr); self.assertIn('Image prompt for this post: Use a purple glow.', pr)
+
+    def test_no_user_prompt_no_block(self):
+        self.assertNotIn('PRIORITY INSTRUCTIONS (', self.prompt())
+
+
+class ReferenceBackgroundTests(Base):
+    def test_prompt_demands_the_reference_background(self):
+        from . import services as sv
+        p = dict(self.project.payload, colors=['#6d28d9', '#ffffff'])
+        pr = sv.image_prompt_for(p, {'text': 'x'}, False, '1:1', True, 'light')
+        self.assertIn('BACKGROUND must be rebuilt as richly', pr); self.assertIn('Recoloring never means simplifying', pr)
+        self.assertNotIn('BACKGROUND must be rebuilt', sv.image_prompt_for(p, {'text': 'x'}, False, '1:1', False, 'light'))

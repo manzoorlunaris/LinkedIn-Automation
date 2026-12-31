@@ -226,31 +226,62 @@ def generate(id:str,g,replace=None):
 IMAGE_STYLE=('Style: a polished, modern, premium social media visual for LinkedIn, with professional art direction, clean composition, realistic '
              'lighting and high-end design quality. Not an illustration, cartoon, clip art or flat vector drawing unless the image prompt explicitly asks for it. '
              '{fmt} format, safe margins, no watermark. Do not invent logos, certifications, statistics or claims.')
-REFERENCE_NOTE=('The attached images are existing designs of this brand. Create a NEW design for the topic below in exactly the same visual language: the same '
-                'background style and color flow (gradients, glow), the same accent colors, layout structure, headline size and weight, panel and illustration style, '
-                'spacing and footer placement. Do not copy their wording, numbers or content, and do not reproduce any logo.')
-THEMES={'dark':'Theme of this image: DARK. Deep dark (navy) background with light text and bright accents, like the dark reference designs.',
-        'light':'Theme of this image: LIGHT. Bright, light background (white or very light tint, soft brand-color gradient) with dark text and the brand accent colors, like the light reference designs. Do not make it dark.'}
+REFERENCE_NOTE=('The attached images are existing designs of this brand. Create a NEW design for the topic below in exactly the same visual language. '
+                'The BACKGROUND must be rebuilt as richly as in the attached images: look at them closely and recreate the same kind of background artwork (the decorative shapes, '
+                'patterns, lines, rings, waves, light effects, glows, textures and their placement and density). Never simplify the background to a plain gradient with corner shadows '
+                'or a plain grid. Also keep the layout structure, headline size and weight, panel and illustration style, spacing and footer placement. '
+                'Do not copy their wording, numbers or content, and do not reproduce any logo.')
+RECOLOR_NOTE=('IMPORTANT: copy only the layout and style of the attached images, NOT their colors. Recolor everything (backgrounds, gradients, glow, panels, accents, text) '
+              'with the brand color palette given below. No color from the attached images may stay, unless it is in that palette. Recoloring never means simplifying: '
+              'every background shape, pattern and effect of the attached images stays, only in palette colors.')
+THEMES={'dark':'Theme of this image: DARK. The background is built from the DARK colors of the brand palette. Light palette colors are used less, for text, icons and small highlights.',
+        'light':'Theme of this image: LIGHT. The background is built from the LIGHT colors of the brand palette. Dark palette colors are used less, for text, icons and small accents.'}
+def _lum(h):
+    h=h.lstrip('#')
+    if len(h)==3: h=''.join(c*2 for c in h)
+    try: r,g,b=int(h[0:2],16),int(h[2:4],16),int(h[4:6],16)
+    except (ValueError,IndexError): return 128
+    return 0.299*r+0.587*g+0.114*b
+def palette_rule(cols,theme=''):
+    """Strict color rule: only palette colors, dark ones lead in dark mode, light ones lead in light mode."""
+    if not cols: return ''
+    dark=[c for c in cols if _lum(c)<70]; light=[c for c in cols if _lum(c)>=170]; mid=[c for c in cols if c not in dark and c not in light]
+    t=[f"STRICT COLOR RULE: use ONLY these exact colors: {', '.join(cols)} (and plain tints or shades of them for gradients and soft shadows). Do not add any other color: no black, no white or grey unless it is in the palette, "
+       "no blue, cyan, green or any other hue that is not in the palette. Never pick a color just because of the dark or light mode. Shadows, glows, gradients, borders and reflections must use "
+       "the palette colors too, and no RGB color fringe, rainbow or chromatic-aberration effect."]
+    t.append('Dark palette colors: '+(', '.join(dark) or 'none')+'. Mid colors (accents, glow, highlights): '+(', '.join(mid) or 'none')+'. Light palette colors: '+(', '.join(light) or 'none')+'.')
+    if theme=='dark': t.append('Dark mode: the background and most large areas use the DARK palette colors'+('' if dark else ' (no dark color is in the palette: use the darkest palette color, never black)')+'. Use the light colors less, but do use them (text, icons, highlights).')
+    elif theme=='light': t.append('Light mode: the background and most large areas use the LIGHT palette colors'+('' if light else ' (no light color is in the palette: use the lightest palette color, never an invented white or grey)')+'. Use the dark colors less, but do use them (text, icons, accents).')
+    return ' '.join(t)
 def image_text_part(p,d,ratio='1:1'):
     head,foot=str(d.get('image_text','')).strip(),str(p.get('footer','')).strip()
     if not head and not foot: return 'Do not put any text on the image.'
     face=('Typography: letterforms like the brand fonts, clear hierarchy' if str(p.get('fonts','')).strip() else 'Typography: modern premium sans-serif (Inter, Montserrat or Helvetica style), bold headline weight, clear hierarchy')
     out=(f'Render exactly this headline on the image, spelled exactly as given: "{head}". ' if head else '')
-    out+=(f'MANDATORY: this image must contain one small footer line reading exactly "{foot}", centered near the bottom, about {brand.FOOT_MARGIN[brand.ratio_of(ratio)]}% of the image height above the bottom edge so it is never cropped, small but clearly readable. Do not leave the footer out. ' if foot else '')
-    return out+'No other text anywhere. '+face+', high contrast and perfectly legible on mobile, generous margins, text placed on a calm area of the image, brand colors for text or accent shapes.'
+    out+=(f'MANDATORY: this image must contain one small footer line reading exactly "{foot}", centered near the bottom, about {brand.FOOT_MARGIN[brand.ratio_of(ratio)]}% of the image height above the bottom edge so it is never cropped, small but clearly readable. Do not leave the footer out, unless the PRIORITY INSTRUCTIONS below forbid text. ' if foot else '')
+    return out+'No other text anywhere, unless the PRIORITY INSTRUCTIONS below ask for it. '+face+', high contrast and perfectly legible on mobile, generous margins, text placed on a calm area of the image, brand colors for text or accent shapes.'
+def priority_block(p,d):
+    """The person's own image instructions come last and win over every generic rule above."""
+    mine=[(lab,str(v).strip()) for lab,v in (('Project image prompt',p.get('brand','')),('Image prompt for this post',d.get('image_brief',''))) if str(v or '').strip()]
+    if not mine: return ''
+    return ('PRIORITY INSTRUCTIONS (written by the person, they override every generic rule above, including the text, headline and footer rules): '
+            'if they forbid something (for example "no text"), do not do it, even if an earlier rule asked for it. If they ask for an element (for example a box with a given text inside), '
+            'build the full design and layout, then add that element and write the given text in it exactly. Where they say nothing, follow the rules above.\n'
+            +'\n'.join(f'{lab}: {v}' for lab,v in mine))
 def image_prompt_for(p,d,personal,ratio='1:1',has_refs=False,theme=''):
     cols=palette(p)
     parts=[(f"LinkedIn visual for the personal profile of {p['name']}." if personal else f"LinkedIn visual for the company page {p['name']}."),IMAGE_STYLE.format(fmt=brand.LABELS[brand.ratio_of(ratio)]),brand.safe_zone(ratio),
            REFERENCE_NOTE if has_refs else '',
+           RECOLOR_NOTE if has_refs and cols else '',
            THEMES.get(theme,''),
-           f"Brand color palette (use these as the dominant color combination, in this order of importance): {', '.join(cols)}." if cols else '',
+           f"Brand color palette (in this order of importance): {', '.join(cols)}." if cols else '',
+           palette_rule(cols,theme),
            (f"Brand fonts: {p['fonts'].strip()}. Use letterforms that look like these fonts for any text." if str(p.get('fonts','')).strip() else ''),
-           (f"Project image prompt (follow it): {p['brand']}" if str(p.get('brand','')).strip() else ''),
-           (f"Image prompt from the user (follow it): {d['image_brief']}" if str(d.get('image_brief','')).strip() else ''),
            (f"Visual concept: {d['image_prompt']}" if str(d.get('image_prompt','')).strip() else ''),
            image_text_part(p,d,ratio),
            (f"Any text, heading or label on the image must be in {LANGUAGES[d['language']]}." if d.get('language') in LANGUAGES else ''),
-           f"The image accompanies this LinkedIn post: {d['text'][:1200]}"]
+           f"The image accompanies this LinkedIn post: {d['text'][:1200]}",
+           priority_block(p,d)]
     return '\n'.join(x for x in parts if x)
 def gemini_image(prompt,ratio='1:1'):
     """Gemini image generation (Interactions API). Gemini only returns JPEG here; converted to PNG bytes."""
